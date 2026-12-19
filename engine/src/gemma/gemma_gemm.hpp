@@ -7,7 +7,7 @@
 namespace strata::gemma {
 
 constexpr int GEMM_MIN_COLS = 32;                          // fewer columns: the quantized mat-vec kernels are as fast
-constexpr size_t GEMM_MAX_WEIGHT_ELEMS = size_t(96) << 20;  // the half-precision copy of one weight matrix (the 262144-row head is left to the mat-vec kernels)
+constexpr size_t GEMM_MAX_WEIGHT_ELEMS = size_t(144) << 20;  // the half-precision copy of one weight matrix (Muse-Glimmer's 6656 x 19968 feed-forward matrices fit; the 262144-row head of Gemma is left to the mat-vec kernels)
 
 // out[c * N + row] = sum_k W[row][k] * x[c][k] for c < ncols; false when this path does not take the call (the caller then uses launch_mmvq's kernels).
 // Set GEMMA_NO_GEMM=1 to turn it off.

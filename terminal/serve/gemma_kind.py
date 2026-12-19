@@ -79,10 +79,12 @@ def model_path(cfg: dict) -> Path | None:
     return None
 
 
-def end_ids(tokenizer) -> set[int]:
+def end_ids(tokenizer, muse: bool = False) -> set[int]:
     ids = set()
     table = getattr(tokenizer, "ids", None) or {}
-    for text in END_TEXTS:
+    if muse:
+        from serve import muse_dialect
+    for text in (muse_dialect.END_TEXTS if muse else END_TEXTS):
         if text in table:                       # <eos> is an ordinary-typed token in this vocabulary: encode() would spell it out
             ids.add(int(table[text]))
             continue
@@ -92,8 +94,11 @@ def end_ids(tokenizer) -> set[int]:
     return ids
 
 
-def literal_tags(tokenizer) -> list[str]:
+def literal_tags(tokenizer, muse: bool = False) -> list[str]:
     """Gemma's control tags a user may quote: written inside a message they stay text."""
+    if muse:
+        from serve import muse_dialect
+        return muse_dialect.literal_tags()
     from serve import gemma_dialect as D
     return [D.CH_OPEN, D.CH_CLOSE, D.CALL_OPEN, D.CALL_CLOSE, D.RESP_OPEN, "<|think|>", "<|turn>", "<turn|>"]
 

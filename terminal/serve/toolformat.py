@@ -8,6 +8,7 @@ that says "this model writes XML calls" and the parser the server picks cannot d
     dsml  DeepSeek-V4's `<｜DSML｜...>` blocks
     hy4   Tencent Hy4-Flash's `<tool_calls:opensource>` / `<arg_key:opensource>` tagged tokens (serve/hy4_dialect.py translates them to the xml form)
     ling32 inclusionAI Ling-3.2-Air's `<tool_call>NAME`, `<arg_key>K</arg_key>`, `<arg_value>V</arg_value>` plain-text tags (serve/ling32_dialect.py translates them to the xml form)
+    muse   Meta Muse-Glimmer's `to=NAME<|message|><atem:function_calls>` messages (serve/muse_dialect.py)
     gemma4 Google Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>` and `<|channel>thought` (serve/gemma_dialect.py)
     none  the template has no tool section
     other the template documents tools in a form this module does not know
@@ -20,6 +21,7 @@ _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _HY4 = "<tool_calls{}>"          # Tencent Hy4-Flash: its template builds `<tool_calls:opensource>` from this and the suffix variable
 _LING32 = ("<tool_call>{function-name}", "<arg_key>{arg-key-1}</arg_key>")     # Ling-3.2-Air: the template's own example of the call (the same spelling as GLM's)
 _GEMMA4 = "<|tool_call>call:"          # Google Gemma 4: `<|tool_call>call:NAME{key:<|"|>v<|"|>}<tool_call|>` (serve/gemma_dialect.py translates it to the xml form)
+_MUSE = "<atem:function_calls>"          # Meta Muse-Glimmer: ` to=NAME<|message|><atem:function_calls>...` (serve/muse_dialect.py)
 _INKLING2 = "<|content_invoke_tool_json|>"   # Thinking Machines Inkling-2-Mini: tool_declare<|content_xml|> + <|content_invoke_tool_json|>
 _XML_OPEN = re.compile(r"<function=[^>]*>")
 
@@ -32,6 +34,8 @@ def tool_format(source: str) -> str:
         return "dsml"
     if _HY4 in source:
         return "hy4"
+    if _MUSE in source and "<|message|>" in source:
+        return "muse"
     if _GEMMA4 in source and "<|channel>" in source:
         return "gemma4"
     if all(part in source for part in _LING32) and ":opensource" not in source:

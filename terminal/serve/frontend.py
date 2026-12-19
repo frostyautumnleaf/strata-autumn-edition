@@ -82,6 +82,7 @@ class ChatTemplate:
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
         self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_muse = _toolformat.tool_format(self.source) == "muse"            # Muse-Glimmer (serve/muse_dialect.py)
         self._is_gemma4 = _toolformat.tool_format(self.source) == "gemma4"        # Gemma 4 (serve/gemma_dialect.py): its template reads tools in the OpenAI wrapper, {"type": "function", "function": {...}}
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
@@ -127,6 +128,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_muse:
+            from serve import muse_dialect
+            kwargs = muse_dialect.template_kwargs(kwargs)
         elif self._is_gemma4:
             from serve import gemma_dialect
             kwargs = gemma_dialect.template_kwargs(kwargs)
@@ -3413,6 +3417,15 @@ class GemmaOutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class MuseOutputParser(GemmaOutputParser):
+    """The parser for Muse-Glimmer: the same shape as Gemma's (a dialect splits the reasoning off and rewrites each call into the Qwen XML form), over serve/muse_dialect.py."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        from serve import muse_dialect
+        self._dialect = muse_dialect.MuseDialect()
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3469,6 +3482,8 @@ def parser_for_template(source: str | None):
     kind = toolformat.tool_format(source or "")
     if kind == "hy4":
         return Hy4OutputParser
+    if kind == "muse":
+        return MuseOutputParser
     if kind == "gemma4":
         return GemmaOutputParser
     if kind == "ling32":

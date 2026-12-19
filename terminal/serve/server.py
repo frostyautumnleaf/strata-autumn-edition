@@ -371,7 +371,7 @@ from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
-from serve import gemma_kind, gemma_dialect  # noqa: E402
+from serve import gemma_kind, gemma_dialect, muse_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
 from serve import hip_graph_env  # noqa: E402
 from serve import kqp_default  # noqa: E402
@@ -4928,9 +4928,10 @@ class Service:
         self.inkling = getattr(engine, "inkling_engine", False) is True   # the Inkling-2-Mini engine: its end tokens & channel tags
         self.ling32 = getattr(engine, "ling32_engine", False) is True    # the Ling-3.2-Air engine: its end tokens, its tagged texts that stay text in a message
         self.gemma = getattr(engine, "gemma_engine", False) is True       # the Gemma 4 / Muse-Glimmer engine: Ling's protocol, its own end tokens and tags
+        self.muse = self.gemma and getattr(template, "_is_muse", False)     # Muse-Glimmer (serve/muse_dialect.py): messages `to=NAME<|message|>`, calls in the atem form
         if self.gemma:
-            self.stop_ids |= gemma_kind.end_ids(tokenizer)
-            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + gemma_kind.literal_tags(tokenizer))
+            self.stop_ids |= gemma_kind.end_ids(tokenizer, self.muse)
+            self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + gemma_kind.literal_tags(tokenizer, self.muse))
         elif self.ling32:
             self.stop_ids |= ling32_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + ling32_kind.literal_tags(tokenizer))
@@ -4981,7 +4982,7 @@ class Service:
             if eos is not None:
                 self.stop_ids = {int(eos)}
         if family == "gemma4":                                # <turn|> 106 and <eos> 1 end a turn (serve/gemma_kind.py)
-            self.stop_ids = set(self.stop_ids) | gemma_kind.end_ids(self.tok)
+            self.stop_ids = set(self.stop_ids) | gemma_kind.end_ids(self.tok, getattr(self, "muse", False))
         if family == "qwen4":                                 # <|im_end|> 248046 and <|endoftext|> 248044 end a turn (serve/qwen4_dialect.py)
             self.stop_ids = set(self.stop_ids) | set(qwen4_dialect.EOS_IDS)
         import serve.frontend as _frontend
@@ -6154,6 +6155,8 @@ class Service:
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
+        if getattr(self, "muse", False):               # Muse-Glimmer's template takes `reasoning_effort` low | medium | high | xhigh and the bos token (serve/muse_dialect.py)
+            return self.template.render(messages, tools=tools, **muse_dialect.template_kwargs(kwargs))
         if getattr(self, "gemma", False):             # Gemma's template thinks only when `enable_thinking` is true: always passed (serve/gemma_dialect.py)
             return self.template.render(messages, tools=tools, **gemma_dialect.template_kwargs(kwargs))
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
@@ -6384,7 +6387,9 @@ class Service:
                         part.update(type="text", text=f"[image omitted: {why}]")
                     else:
                         part["source"] = str(image)
-        if getattr(self, "gemma", False):
+        if getattr(self, "muse", False):
+            kwargs = muse_dialect.template_kwargs(kwargs)
+        elif getattr(self, "gemma", False):
             kwargs = {**kwargs, "enable_thinking": gemma_dialect.wants_thinking(kwargs)}
         elif getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
@@ -6852,7 +6857,7 @@ class Service:
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call")   # #4622: opt-in, as for a deferred tool
-        if getattr(self, "gemma", False) and hasattr(parser, "_dialect"):
+        if getattr(self, "gemma", False) and not getattr(self, "muse", False) and hasattr(parser, "_dialect"):
             tail = getattr(self, "_gemma_think_tail", None)
             if tail is None:
                 tail = self._gemma_think_tail = self.tok.encode(gemma_dialect.CH_OPEN + "thought\n", parse_special=True)
@@ -10820,6 +10825,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = hy4_dialect.force_text
         elif svc.inkling:
             svc._force_text = inkling_dialect.force_text
+        elif svc.muse:
+            svc._force_text = muse_dialect.force_text
+            muse_dialect.set_default(cfg.get("thinking") or "high")
+            print(f"[strata] Muse-Glimmer: reasoning strength {muse_dialect.effort_of({})} for requests that name none", flush=True)
         elif svc.gemma:
             svc._force_text = gemma_dialect.force_text
             gemma_dialect.set_default(gemma_kind.thinking_default(cfg))      # `--thinking on|off` (cfg "thinking"); a request's own setting wins

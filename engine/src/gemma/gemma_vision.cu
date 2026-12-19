@@ -291,6 +291,7 @@ struct VisionEncoder::Impl {
     float eps = 1e-6f;
     std::vector<void*> allocs;
     W patch_w, proj;
+    bool meta_only = false;            // a primary tower that has helper cards: reads the file's numbers, holds no weights (a Muse tower is 3.9 GB)
     bool muse = false;                 // the tower is Muse-Glimmer's (50 layer-normed blocks, 2-D rope, sparse windows), not Gemma 4's
     std::vector<MBlock> mblk;
     W mm0, mm1, mm2;
@@ -421,6 +422,7 @@ struct VisionEncoder::Impl {
         if (merge != 2 || hd % 8 != 0 || hd % 4 != 0) { err = "unsupported Muse tower geometry"; return false; }
         if (max_tokens == 1120) max_tokens = 1024;     // Gemma's default is not Muse's
         max_tokens = std::min(max_tokens, 4096);
+        if (meta_only) return true;
         CK(cudaSetDevice(device));
         CK(cudaStreamCreate(&st));
         if (!upf_half("v.patch_embd.weight", patch_w, embd, 3 * patch * patch, err)) return false;
@@ -761,6 +763,7 @@ int VisionEncoder::n_embd() const { return p_->out_dim; }
 std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, int device, int min_tokens, int max_tokens, const std::vector<int>& helpers, std::string& err) {
     std::unique_ptr<VisionEncoder> v(new VisionEncoder());
     v->p_->device = device;
+    v->p_->meta_only = !helpers.empty() && std::any_of(helpers.begin(), helpers.end(), [&](int d) { return d != device; });
     if (min_tokens > 0) v->p_->min_tokens = min_tokens;
     if (max_tokens > 0) v->p_->max_tokens = max_tokens;
     if (!v->p_->load(mmproj, err)) return nullptr;
@@ -774,6 +777,7 @@ std::unique_ptr<VisionEncoder> VisionEncoder::create(const std::string& mmproj, 
         if (!h->load(mmproj, herr)) { fprintf(stderr, "[vision] card %d cannot hold the picture tower (%s); it is left out\n", d, herr.c_str()); h->release(); continue; }
         v->extra_.push_back(std::move(h));
     }
+    if (v->p_->meta_only && v->extra_.empty()) { err = "no card named in --vision-gpus could hold the picture tower"; return nullptr; }
     return v;
 }
 bool VisionEncoder::encode_rgb(const uint8_t* rgb, int w, int h, std::vector<float>& out, std::string& err) { return p_->encode(rgb, w, h, out, err); }

@@ -3366,6 +3366,7 @@ class Vision:
                                                         # started without; None until it has started
         self.proc = None
         self.stopped = True
+        self.helpers: list["Vision"] = []                # more readers on other cards (vision.extra_cuda_devices): encode_all gives them pictures too
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
@@ -3641,6 +3642,8 @@ class Vision:
 
     def unload(self):
         """Stop the encoder process (its VRAM or RAM goes back); the encoded images stay cached on disk."""
+        for h in self.helpers:
+            h.unload()
         self.close()
         self.stopped = True
         if self.elastic and self.on_cpu:                # the next start tries the card again
@@ -3667,7 +3670,8 @@ class Vision:
         try:
             with self.lock:
                 self._ensure_dir()
-                return all(self._key_of(src)[0] in self.cache for src in sources)
+                keys = [self._key_of(src)[0] for src in sources]
+                return all(k in self.cache or any(k in h.cache for h in self.helpers) for k in keys)
         except (ValueError, OSError):
             return False                                # encode() says what is wrong with it
 
@@ -3790,7 +3794,11 @@ class Vision:
     @contextlib.contextmanager
     def batch(self):
         """Keep encoded files until a request has copied them.  Acquire the service FIFO before this lock."""
-        with self.lock, self.retain_cache():
+        with contextlib.ExitStack() as stack:
+            for h in self.helpers:
+                stack.enter_context(h.retain_cache())
+            stack.enter_context(self.lock)
+            stack.enter_context(self.retain_cache())
             yield
 
 
@@ -3798,11 +3806,63 @@ class Vision:
         """encode() for every image of one request: the files of this request's earlier images are never evicted to
         make room for a later one (#1072: with more than 64 unique images the first was deleted before the request
         had read it).  `cancel` (#1999): a request whose client left does not encode its next pictures."""
+        helpers = [h for h in self.helpers if h.alive()]
+        if helpers and len(sources) > 1:
+            return self._encode_all_on_cards(sources, helpers, cancel)
         out: list[tuple[Path, int]] = []
         for src in sources:
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
             out.append(self.encode(src, keep=[p for p, _ in out]))
+        return out
+
+    def _encode_all_on_cards(self, sources: list, helpers: list, cancel=None) -> list[tuple[Path, int]]:
+        """encode_all with the pictures spread over this reader and its helpers (one reader on each of several cards): each reader takes
+        the next picture that is not encoded yet as soon as it is free, so N cards read N pictures at once.  This reader works on the
+        calling thread (batch() holds its lock); the helpers' own threads.  A picture a helper cannot read is read here afterwards.
+        A picture some reader already holds is not read again."""
+        readers = [self] + helpers
+        out: list = [None] * len(sources)
+        todo: queue.Queue = queue.Queue()
+        for i, src in enumerate(sources):
+            key = self._key_of(src)[0]
+            holder = next((r for r in readers if key in r.cache), None)
+            if holder is not None:
+                out[i] = holder.encode(src)                      # a hit: the cache's answer
+            else:
+                todo.put(i)
+        failed: list[int] = []
+        gone = threading.Event()
+
+        def work(reader, local: bool):
+            while not gone.is_set():
+                if cancel is not None and cancel.is_set():
+                    return
+                try:
+                    i = todo.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    out[i] = reader.encode(sources[i])
+                except Exception:
+                    if local:
+                        gone.set()
+                        raise
+                    failed.append(i)                              # this card's reader did not manage it: the first reader takes it below
+                    return
+
+        threads = [threading.Thread(target=work, args=(h, False), daemon=True, name="vision-helper") for h in helpers]
+        for t in threads:
+            t.start()
+        try:
+            work(self, True)
+        finally:
+            for t in threads:
+                t.join()
+        if cancel is not None and cancel.is_set():
+            raise ClientGone()
+        for i in failed:
+            out[i] = self.encode(sources[i])
         return out
 
     def encode(self, source, keep=()) -> tuple[Path, int]:
@@ -3903,8 +3963,34 @@ class Vision:
     def shutdown(self):
         """#914: close() for good: the server ends, so the encoder's directory (one ~10 MB .sve per image, on a tmpfs
         /tmp that is RAM) goes with it instead of piling up with every start.  unload() keeps it for the restart."""
+        for h in self.helpers:
+            h.shutdown()
         self.close()
         shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def start_picture_helpers(vision, cfg: dict, vcfg: dict, env: dict, lazy: bool) -> None:
+    """More picture readers on other cards ("vision": {"extra_cuda_devices": [1, 2]}, numbered like nvidia-smi): a request with several pictures
+    (video groups) has them read on all those cards at once, not one after another on one card (Vision.encode_all).  They start now, before
+    the engine, so the engine sizes its expert cache around the room they take.  Only for resident readers; a card with no room or a reader
+    that does not start is left out with one line, and the server goes on with the readers it has."""
+    devices = [d for d in (cfg.get("vision") or {}).get("extra_cuda_devices") or [] if isinstance(d, int)]
+    if not devices or lazy or vision.elastic or vision.on_cpu or not vcfg.get("gpu"):
+        return
+    for dev in devices:
+        sub = dict(cfg, vision=dict(cfg.get("vision") or {}, cuda_device=dev))
+        try:
+            helper = Vision(dict(vcfg, elastic=False), log=vision.spawn[1], env=vision_env(sub, env))
+        except (RuntimeError, OSError) as e:
+            print(f"[strata] images: no picture reader on card {dev} ({' '.join(str(e).split())[:160]}); pictures are read on the other cards", flush=True)
+            continue
+        if helper.on_cpu:
+            helper.shutdown()
+            print(f"[strata] images: card {dev} has no room for a picture reader; pictures are read on the other cards", flush=True)
+            continue
+        vision.helpers.append(helper)
+    if vision.helpers:
+        print(f"[strata] images: pictures are read on {1 + len(vision.helpers)} cards at once", flush=True)
 
 
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
@@ -10633,6 +10719,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             try:
                 vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
                                 env=vision_env(cfg, env), lazy=lazy)
+                start_picture_helpers(vision, cfg, vcfg, env, lazy)
             except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
                 cfg = text_only_after_reader_failure(cfg, e)
                 vision = None

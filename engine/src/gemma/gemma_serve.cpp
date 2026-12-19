@@ -178,7 +178,9 @@ int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 
 }  // namespace
 
-int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
+int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
+    ServeOpts so = so_in;
+    if (E.cfg().arch == Arch::Muse && so.image_token == 258880) { so.image_token = 200092; so.image_begin = 200080; so.image_end = 200081; }   // Muse-Glimmer: <|patch|> (the template's picture), <|image_start|>, <|image_end|>
     g_out = fdopen(dup(fileno(stdout)), "w");
     dup2(fileno(stderr), fileno(stdout));   // every other printf of the process goes to stderr
     const ModelCfg& c = E.cfg();
@@ -188,6 +190,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so) {
     if (!so.mmproj.empty()) {
         vis = VisionEncoder::create(so.mmproj, E.device(), so.image_min_tokens, so.image_max_tokens, so.vision_gpus, verr);
         if (!vis) { proto("ERR vision: %s", verr.c_str()); return 1; }
+        if (vis->n_embd() != c.n_embd) { proto("ERR vision: the projector gives rows of %d, the model takes %d", vis->n_embd(), c.n_embd); return 1; }
     }
     std::string base = model;
     if (const size_t sl = base.find_last_of('/'); sl != std::string::npos) base = base.substr(sl + 1);

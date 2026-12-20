@@ -46,6 +46,12 @@ class LoopFromEnvironment(unittest.TestCase):
         finally:
             other.cleanup()
 
+    def test_on_looks_in_the_folder_of_the_pack(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / F.LOOP_FILE).write_bytes(b"x")
+            cfg = {"arch": F.ARCH, "args": ["--pack", str(Path(d) / "pack"), "--native", "/nowhere/m.gguf", "--expert-profile", str(Path(d) / "expert-profile.bin")]}
+            self.assertEqual(self.key(cfg, {K.LOOP_ENV: "on"}), str(Path(d) / F.LOOP_FILE))
+
     def test_off_unset_and_missing_leave_loop_off(self):
         for env in ({}, {K.LOOP_ENV: ""}, {K.LOOP_ENV: "off"}, {K.LOOP_ENV: "0"}, {K.LOOP_ENV: str(self.dir / "none.safetensors")}):
             self.assertIsNone(self.key(self.cfg, env), env)

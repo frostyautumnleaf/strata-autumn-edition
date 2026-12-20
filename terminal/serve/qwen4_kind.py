@@ -52,7 +52,7 @@ def lean_on(env=None) -> bool:
 
 def loop_file_from_env(cfg: dict, env=None) -> str | None:
     """The Loop file the ENVIRONMENT asks for, for a run config that has no `qwen4_loop` key: `STRATA_QWEN4_LOOP=<file>` names it, `STRATA_QWEN4_LOOP=on` (or 1, true, yes) looks for
-    Qwen4-35B-A3B-Loop.safetensors beside the model file, in a `loop` folder there, and in the data folder (STRATA_DATA_DIR); off / 0 / empty asks for nothing.  This is how a program that writes
+    Qwen4-35B-A3B-Loop.safetensors beside the model file, in a `loop` folder there, in the folder of the prepared pack (`--pack`, `--expert-profile`) and in the data folder (STRATA_DATA_DIR); off / 0 / empty asks for nothing.  This is how a program that writes
     the run config itself (Autumn Natter) gets Loop without a key of its own: whoever starts the server sets the variable.  None when the variable is not set, names no file, or the file is not there."""
     import os
     from strata_control import qwen4_family
@@ -68,6 +68,10 @@ def loop_file_from_env(cfg: dict, env=None) -> str | None:
         if flag in args[:-1]:
             model = Path(args[args.index(flag) + 1]).expanduser()
             places += [model.parent, model.parent / "loop", model.parent.parent]
+    for flag in ("--pack", "--expert-profile"):            # the folder a program keeps the model's prepared files in (Natter: <packs>/<model>/pack and expert-profile.bin, with the draft layer beside them)
+        if flag in args[:-1]:
+            prepared = Path(args[args.index(flag) + 1]).expanduser()
+            places += [prepared.parent, prepared.parent / "loop"] if flag == "--pack" else [prepared.parent]
     if env.get("STRATA_DATA_DIR"):
         places += [Path(env["STRATA_DATA_DIR"]), Path(env["STRATA_DATA_DIR"]) / "loop"]
     for place in places:

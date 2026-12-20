@@ -40,6 +40,14 @@ NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 i
 
 
 LOOP_ENV = "STRATA_QWEN4_LOOP"
+LEAN_ENV = "STRATA_QWEN4_LEAN"                 # on: Loop (when its file is found) and a thinking budget of LEAN_BUDGET tokens, each only where nothing else names it
+LEAN_BUDGET = 2000                              # measured on LiveCodeBench v6: thinking -75 %, total tokens -69 %, accuracy not lower (docs/QWEN4_LOOP_AND_THINKING.md)
+
+
+def lean_on(env=None) -> bool:
+    """Is STRATA_QWEN4_LEAN on (on, 1, true, yes)?  The one switch for Loop plus a thinking budget, for a program that cannot name either (Autumn Natter)."""
+    import os
+    return str((os.environ if env is None else env).get(LEAN_ENV) or "").strip().lower() in ("on", "1", "true", "yes")
 
 
 def loop_file_from_env(cfg: dict, env=None) -> str | None:
@@ -49,7 +57,7 @@ def loop_file_from_env(cfg: dict, env=None) -> str | None:
     import os
     from strata_control import qwen4_family
     env = os.environ if env is None else env
-    word = str(env.get(LOOP_ENV) or "").strip()
+    word = str(env.get(LOOP_ENV) or "").strip() or ("on" if lean_on(env) else "")
     if not word or word.lower() in ("off", "0", "false", "no"):
         return None
     if word.lower() not in ("on", "1", "true", "yes"):
@@ -74,13 +82,15 @@ def with_env_loop(cfg: dict, env=None, *, announce: bool = True) -> dict:
     if not is_qwen4(cfg) or cfg.get("qwen4_loop"):
         return cfg
     import os
-    word = str((os.environ if env is None else env).get(LOOP_ENV) or "").strip()
+    from strata_control import qwen4_family
+    envs = os.environ if env is None else env
+    word = str(envs.get(LOOP_ENV) or "").strip() or ("on" if lean_on(envs) else "")
     if not word or word.lower() in ("off", "0", "false", "no"):
         return cfg
     found = loop_file_from_env(cfg, env)
     if not found:
         if announce:
-            print(f"[strata] Qwen4-35B-A3B: {LOOP_ENV}={word!r} names no Loop file that exists, so Loop stays off", flush=True)
+            print(f"[strata] Qwen4-35B-A3B: {LOOP_ENV}={word!r} (or {LEAN_ENV}) finds no Loop file ({qwen4_family.LOOP_FILE} next to the model, in its loop folder or in STRATA_DATA_DIR), so Loop stays off", flush=True)
         return cfg
     if announce:
         print(f"[strata] Qwen4-35B-A3B: Loop from {LOOP_ENV}: {found}", flush=True)
@@ -112,7 +122,7 @@ def with_env_thinking(cfg: dict, env=None, *, announce: bool = True) -> dict:
             out["reasoning_effort"] = "none" if level == "off" else qwen4_family.EFFORT_TEMPLATE_VALUE.get(level, level)
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: thinking effort {level} from {EFFORT_ENV}", flush=True)
-    num = str(env.get(BUDGET_ENV) or "").strip()
+    num = str(env.get(BUDGET_ENV) or "").strip() or (str(LEAN_BUDGET) if lean_on(env) else "")
     if num and cfg.get("reasoning_budget_tokens") is None:
         if num.isdigit():
             out["reasoning_budget_tokens"] = int(num)

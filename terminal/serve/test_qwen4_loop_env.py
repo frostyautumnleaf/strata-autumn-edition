@@ -77,6 +77,27 @@ class ThinkingFromEnvironment(unittest.TestCase):
         self.assertIs(K.with_env_thinking(other, {K.EFFORT_ENV: "low"}, announce=False), other)
 
 
+class LeanSwitch(unittest.TestCase):
+    def test_lean_is_loop_plus_the_budget(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / F.LOOP_FILE).write_bytes(b"x")
+            cfg = {"arch": F.ARCH, "args": ["--native", str(Path(d) / "m-00001.gguf")]}
+            env = {K.LEAN_ENV: "on"}
+            self.assertEqual(K.with_env_loop(cfg, env, announce=False)[F.LOOP_CONFIG_KEY], str(Path(d) / F.LOOP_FILE))
+            self.assertEqual(K.with_env_thinking(cfg, env, announce=False)["reasoning_budget_tokens"], K.LEAN_BUDGET)
+
+    def test_a_named_value_wins_over_lean(self):
+        cfg = {"arch": F.ARCH, "args": [], "reasoning_budget_tokens": 7}
+        self.assertEqual(K.with_env_thinking(cfg, {K.LEAN_ENV: "1", K.BUDGET_ENV: "9"}, announce=False)["reasoning_budget_tokens"], 7)
+        self.assertEqual(K.with_env_thinking({"arch": F.ARCH}, {K.LEAN_ENV: "1", K.BUDGET_ENV: "9"}, announce=False)["reasoning_budget_tokens"], 9)
+        self.assertNotIn("reasoning_budget_tokens", K.with_env_thinking({"arch": F.ARCH}, {K.LEAN_ENV: "off"}, announce=False))
+
+    def test_lean_without_a_loop_file_keeps_loop_off_but_the_budget_stays(self):
+        cfg = {"arch": F.ARCH, "args": ["--native", "/nowhere/m.gguf"]}
+        self.assertNotIn(F.LOOP_CONFIG_KEY, K.with_env_loop(cfg, {K.LEAN_ENV: "on"}, announce=False))
+        self.assertEqual(K.with_env_thinking(cfg, {K.LEAN_ENV: "on"}, announce=False)["reasoning_budget_tokens"], K.LEAN_BUDGET)
+
+
 class OwnBuildByName(unittest.TestCase):
     def test_quant_word_of_the_file_name(self):
         self.assertEqual(F.own_build_of_name("Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf"), "UD-Q8_K_XL")

@@ -1,0 +1,1 @@
+Think efficiently. Reason only as much as the task needs: plan briefly, decide, and write the answer. Do not re-derive facts you already settled, do not re-check a result more than once, and do not list alternatives you will not use. If you are unsure between two reasonable options, pick the simpler one and go on.

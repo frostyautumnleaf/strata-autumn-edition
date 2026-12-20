@@ -2813,6 +2813,19 @@ def gguf_build_of_shards(shards) -> str | None:
         name, bytes_, _sha = GGUF_QUANTS[build]["shard1"]
         if paths[0].name == name or size == bytes_:
             return build
+    return own_build_of_name(paths[0].name)
+
+
+def own_build_of_name(file_name: str) -> str | None:
+    """A person's OWN file of Qwen4-35B-A3B's shape (a fine-tune or merge such as `Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf`; `--model-path` is for these): the Unsloth build whose
+    quant word the file name carries (`Q8_K_XL` -> UD-Q8_K_XL), longest word first so `IQ3_XXS` is not read as `Q3_XXS`.  The files are used as that build (its profile, fit rule and Loop
+    row); None when the name carries no quant of the Unsloth list (the build is then not guessed)."""
+    upper = file_name.upper()
+    words = sorted(((b[3:] if b.startswith("UD-") else b, b) for b in GGUF_BUILDS if b.startswith("UD-")), key=lambda w: -len(w[0]))
+    for word, build in words:
+        at = upper.find(word.upper())
+        if at >= 0 and not (at > 0 and upper[at - 1].isalnum()):
+            return build
     return None
 
 

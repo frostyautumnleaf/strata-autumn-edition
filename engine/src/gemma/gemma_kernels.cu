@@ -211,6 +211,135 @@ template <int TYPE> void dispatch_nc(const void* W, int N, int K, const Q81* xq,
     else run_mmvq<TYPE, 16>(W, N, K, xq, xf, out, ncols, s);
 }
 
+
+// ---- several columns: one warp serves R weight rows, so a block of activations read for a column is used R times (the one-row kernel above re-reads every column's
+// activations from L1 for every row, about 17 bytes of them per byte of weight at 16 columns, and that read, not the weights, sets its speed)
+// a sub-block of 32 weights as 8 packed ints with its scales (a0, a1, bm: what each type needs) and `combine`, which turns the two partial dots (w[0..3].y[0..3], w[4..7].y[4..7])
+// into the sub-block's term, written exactly like the one-row kernels' expressions (so that both kernels give the same bits)
+template <int TYPE> struct SubBlock;
+template <> struct SubBlock<T_Q8_0> {
+    static constexpr int PER = 1, BYTES = 34, ELEMS = 32;
+    __device__ static void get(const uint8_t* wb, int, int (&w)[8], float& a0, float& a1, float& bm) {
+        a0 = a1 = h2f(ld16(wb)); bm = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) w[i] = ld32(wb + 2 + 4 * i);
+    }
+    __device__ static float combine(float a0, float, float, float dy, float, int p0, int p1) { return a0 * dy * static_cast<float>(p0 + p1); }
+};
+template <> struct SubBlock<T_Q4_0> {
+    static constexpr int PER = 1, BYTES = 18, ELEMS = 32;
+    __device__ static void get(const uint8_t* wb, int, int (&w)[8], float& a0, float& a1, float& bm) {
+        const float dw = h2f(ld16(wb)); a0 = a1 = dw; bm = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const int raw = ld32(wb + 2 + 4 * i); w[i] = raw & 0x0F0F0F0F; w[i + 4] = (raw >> 4) & 0x0F0F0F0F; }
+    }
+    __device__ static float combine(float a0, float, float, float dy, float sy, int p0, int p1) { return a0 * (dy * static_cast<float>(p0 + p1) - 8.f * sy); }
+};
+template <bool HI5> struct SubBlockK {
+    static constexpr int PER = 8, BYTES = HI5 ? 176 : 144, ELEMS = 256;
+    __device__ static void get(const uint8_t* wb, int j, int (&w)[8], float& a0, float& a1, float& bm) {
+        const float d = h2f(ld16(wb)), dmin = h2f(ld16(wb + 2));
+        int sd, sm; k4_sm(j, wb + 4, sd, sm);
+        a0 = a1 = d * sd; bm = dmin * sm;
+        const uint8_t* qh = wb + 16;
+        const uint8_t* qs = wb + (HI5 ? 48 : 16);
+        const int base = (j >> 1) * 32;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int raw = *reinterpret_cast<const int*>(qs + base + 4 * i);
+            int nib = (raw >> (4 * (j & 1))) & 0x0F0F0F0F;
+            if (HI5) nib |= ((*reinterpret_cast<const int*>(qh + 4 * i) >> j) & 0x01010101) << 4;
+            w[i] = nib;
+        }
+    }
+    __device__ static float combine(float a0, float, float bm, float dy, float sy, int p0, int p1) { return a0 * dy * static_cast<float>(p0 + p1) - bm * sy; }
+};
+template <> struct SubBlock<T_Q4_K> : SubBlockK<false> {};
+template <> struct SubBlock<T_Q5_K> : SubBlockK<true> {};
+template <> struct SubBlock<T_Q6_K> {
+    static constexpr int PER = 8, BYTES = 210, ELEMS = 256;
+    __device__ static void get(const uint8_t* wb, int j, int (&w)[8], float& a0, float& a1, float& bm) {
+        const uint8_t* ql = wb; const uint8_t* qh = wb + 128; const int8_t* sc = reinterpret_cast<const int8_t*>(wb + 192);
+        const float d = h2f(ld16(wb + 208));
+        const int h = j >> 2, qd = j & 3;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int lo = ld32(ql + 64 * h + 32 * (qd & 1) + 4 * i);
+            const int hb = ld32(qh + 32 * h + 4 * i);
+            const int v = ((lo >> (4 * (qd >> 1))) & 0x0F0F0F0F) | (((hb >> (2 * qd)) & 0x03030303) << 4);
+            w[i] = __vsubss4(v, 0x20202020);
+        }
+        const int a = 8 * h + 2 * qd;
+        a0 = static_cast<float>(sc[a]); a1 = static_cast<float>(sc[a + 1]); bm = d;   // bm carries the block scale
+    }
+    __device__ static float combine(float a0, float a1, float d, float dy, float, int p0, int p1) { return d * dy * (a0 * static_cast<float>(p0) + a1 * static_cast<float>(p1)); }
+};
+
+template <int TYPE, int NC, int R> __global__ void k_mmvq_mr(const uint8_t* __restrict__ W, int N, int K, const Q81* __restrict__ xq, float* __restrict__ out, int ncols) {
+    using SB = SubBlock<TYPE>;
+    const int lane = threadIdx.x, row0 = (blockIdx.x * ROWS_PER_BLOCK + threadIdx.y) * R;
+    if (row0 >= N) return;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.f;
+    const int kb = K / 32, nb = K / SB::ELEMS;
+    const size_t rowbytes = static_cast<size_t>(nb) * SB::BYTES;
+    const uint8_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = W + static_cast<size_t>(min(row0 + r, N - 1)) * rowbytes;
+    for (int b = lane; b < nb; b += 32) {
+#pragma unroll
+        for (int j = 0; j < SB::PER; ++j) {
+            int w[R][8];
+            float a0[R], a1[R], bm[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) SB::get(wr[r] + static_cast<size_t>(b) * SB::BYTES, j, w[r], a0[r], a1[r], bm[r]);
+            const Q81* xb = xq + b * SB::PER + j;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81& y = xb[static_cast<size_t>(c) * kb];
+                int yv[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) yv[i] = yq(y, i);
+                float dy, sy; unpack_ds(y, dy, sy);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int p0 = 0, p1 = 0;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) { p0 = __dp4a(w[r][i], yv[i], p0); p1 = __dp4a(w[r][i + 4], yv[i + 4], p1); }
+                    acc[r][c] += SB::combine(a0[r], a1[r], bm[r], dy, sy, p0, p1);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = warp_sum(acc[r][c]);
+            if (lane == 0 && c < ncols && row0 + r < N) out[static_cast<size_t>(c) * N + row0 + r] = v;
+        }
+}
+
+template <int TYPE, int NC, int R> void run_mmvq_mr(const void* W, int N, int K, const Q81* xq, float* out, int ncols, cudaStream_t s) {
+    dim3 blk(32, ROWS_PER_BLOCK), grid((N + ROWS_PER_BLOCK * R - 1) / (ROWS_PER_BLOCK * R));
+    k_mmvq_mr<TYPE, NC, R><<<grid, blk, 0, s>>>(static_cast<const uint8_t*>(W), N, K, xq, out, ncols);
+}
+template <int TYPE, int NC> void run_mr(const void* W, int N, int K, const Q81* xq, float* out, int ncols, cudaStream_t s) {
+    if (N >= 4096) run_mmvq_mr<TYPE, NC, 4>(W, N, K, xq, out, ncols, s);
+    else if (N >= 1024) run_mmvq_mr<TYPE, NC, 2>(W, N, K, xq, out, ncols, s);
+    else run_mmvq_mr<TYPE, NC, 1>(W, N, K, xq, out, ncols, s);
+}
+static bool g_mmvq_legacy = std::getenv("GEMMA_MMVQ_OLD") != nullptr;
+template <int TYPE> bool dispatch_mr(const void* W, int N, int K, const Q81* xq, float* out, int ncols, cudaStream_t s) {
+    if (g_mmvq_legacy || ncols <= 4 || !xq) return false;
+    if (ncols <= 8) run_mr<TYPE, 8>(W, N, K, xq, out, ncols, s);
+    else run_mr<TYPE, 16>(W, N, K, xq, out, ncols, s);
+    return true;
+}
+
 // ---- norms and elementwise ----
 __global__ void k_rms(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ add, float* __restrict__ y, int dim, float eps) {
     const float* xr = x + static_cast<size_t>(blockIdx.x) * dim;
@@ -477,11 +606,11 @@ static void mmvq_kernels(int type, const void* W, int N, int K, const Q81* xq, c
         const float* f = xf ? xf + static_cast<size_t>(c0) * K : nullptr;
         float* o = out + static_cast<size_t>(c0) * N;
         switch (type) {
-            case T_Q8_0: dispatch_nc<T_Q8_0>(W, N, K, q, f, o, nc, s); break;
-            case T_Q4_0: dispatch_nc<T_Q4_0>(W, N, K, q, f, o, nc, s); break;
-            case T_Q4_K: dispatch_nc<T_Q4_K>(W, N, K, q, f, o, nc, s); break;
-            case T_Q5_K: dispatch_nc<T_Q5_K>(W, N, K, q, f, o, nc, s); break;
-            case T_Q6_K: dispatch_nc<T_Q6_K>(W, N, K, q, f, o, nc, s); break;
+            case T_Q8_0: if (!dispatch_mr<T_Q8_0>(W, N, K, q, o, nc, s)) dispatch_nc<T_Q8_0>(W, N, K, q, f, o, nc, s); break;
+            case T_Q4_0: if (!dispatch_mr<T_Q4_0>(W, N, K, q, o, nc, s)) dispatch_nc<T_Q4_0>(W, N, K, q, f, o, nc, s); break;
+            case T_Q4_K: if (!dispatch_mr<T_Q4_K>(W, N, K, q, o, nc, s)) dispatch_nc<T_Q4_K>(W, N, K, q, f, o, nc, s); break;
+            case T_Q5_K: if (!dispatch_mr<T_Q5_K>(W, N, K, q, o, nc, s)) dispatch_nc<T_Q5_K>(W, N, K, q, f, o, nc, s); break;
+            case T_Q6_K: if (!dispatch_mr<T_Q6_K>(W, N, K, q, o, nc, s)) dispatch_nc<T_Q6_K>(W, N, K, q, f, o, nc, s); break;
             case T_F32: dispatch_nc<T_F32>(W, N, K, q, f, o, nc, s); break;
             case T_F16: dispatch_nc<T_F16>(W, N, K, q, f, o, nc, s); break;
             case T_BF16: dispatch_nc<T_BF16>(W, N, K, q, f, o, nc, s); break;

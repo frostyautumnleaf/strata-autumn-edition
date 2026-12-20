@@ -130,6 +130,7 @@ class ChatTemplate:
             kwargs = ling32_dialect.template_kwargs(kwargs)
         elif self._is_muse:
             from serve import muse_dialect
+            messages = muse_dialect.prepare_messages(messages)
             kwargs = muse_dialect.template_kwargs(kwargs)
         elif self._is_gemma4:
             from serve import gemma_dialect

@@ -204,6 +204,33 @@ def template_kwargs(kwargs: dict | None) -> dict:
     return out
 
 
+def prepare_messages(messages):
+    """The template names each tool result by looking its `tool_call_id` up in the calls before it (and refuses a result it cannot name).  The server may have dropped the ids by then
+    (a call is kept as name + arguments), so every result is named here: by its id when that is there, else by the place it has among the calls of the turn before it."""
+    out, pending, by_id = [], [], {}
+    for m in messages:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            calls = [c for c in m["tool_calls"] if isinstance(c, dict)]
+            pending = [(c.get("id"), (c.get("function") or {}).get("name", "")) for c in calls]
+            for cid, name in pending:
+                if cid:
+                    by_id[cid] = name
+        elif m.get("role") == "tool" and not m.get("name"):
+            name = by_id.get(m.get("tool_call_id") or "")
+            if not name and pending:
+                name = pending[0][1]
+            m = {**m, "name": name or "tool"}
+        if m.get("role") == "tool" and pending:
+            cid = m.get("tool_call_id")
+            hit = next((i for i, (i_id, _) in enumerate(pending) if cid and i_id == cid), 0)
+            pending.pop(hit)
+        out.append(m)
+    return out
+
+
 def force_text(force):
     """forced_call's opening of the call the reply must make (Qwen's spelling) in Muse's: `<tool_call>\\n<function=NAME>\\n` -> ` to=NAME<|message|><atem:function_calls>...`."""
     if not isinstance(force, str):

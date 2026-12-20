@@ -1,6 +1,7 @@
+import os
 import json, sys, collections
 for tag in sys.argv[1:]:
-    rows = [json.loads(l) for l in open(f"/mnt/terrabyte/ai/autumn_conditioning_dev/qwen4loop/results/{tag}.jsonl")]
+    rows = [json.loads(l) for l in open(os.path.dirname(os.path.abspath(__file__)) + f"/results/{tag}.jsonl")]
     by = collections.defaultdict(list)
     for r in rows: by[r["set"] if r["set"] != "HumanEval" else "he"].append(r); by["ALL"].append(r)
     print(f"== {tag}  ({len(rows)} items)")

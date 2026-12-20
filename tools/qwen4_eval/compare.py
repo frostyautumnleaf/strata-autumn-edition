@@ -1,6 +1,7 @@
 """compare.py BASE TAG...  paired on the ids both runs finished: accuracy, mean thinking tokens, ratio, mean total tokens, mean seconds, per set."""
+import os
 import json, sys, collections
-def load(t): return {json.loads(l)["id"]: json.loads(l) for l in open(f"results/{t}.jsonl")}
+def load(t): return {json.loads(l)["id"]: json.loads(l) for l in open(os.path.dirname(os.path.abspath(__file__)) + f"/results/{t}.jsonl")}
 base = load(sys.argv[1])
 for tag in sys.argv[2:]:
     run = load(tag); ids = [i for i in run if i in base]

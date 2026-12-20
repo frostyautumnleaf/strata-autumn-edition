@@ -5,7 +5,7 @@ src = open(os.path.dirname(os.path.abspath(__file__)) + "/evalrun.py").read().re
 ns = {"__name__": "evalrun", "__file__": os.path.abspath("evalrun.py")}; exec(compile(src, "evalrun.py", "exec"), ns)
 sets = ns["load_sets"](["blender"]); items = {i["id"]: i for s in sets.values() for i in s}
 for tag in sys.argv_saved[1:]:
-    p = f"results/{tag}.jsonl"; rows = [json.loads(l) for l in open(p)]; ch = 0
+    p = os.path.dirname(os.path.abspath(__file__)) + f"/results/{tag}.jsonl"; rows = [json.loads(l) for l in open(p)]; ch = 0
     for r in rows:
         if r["id"] in items and r["finish"] == "stop":
             ok, why = ns["grade"](items[r["id"]], r["content"])

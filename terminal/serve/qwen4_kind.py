@@ -87,6 +87,42 @@ def with_env_loop(cfg: dict, env=None, *, announce: bool = True) -> dict:
     return {**cfg, "qwen4_loop": found}
 
 
+EFFORT_ENV = "STRATA_QWEN4_EFFORT"
+BUDGET_ENV = "STRATA_QWEN4_THINK_BUDGET"
+
+
+def with_env_thinking(cfg: dict, env=None, *, announce: bool = True) -> dict:
+    """`cfg` with the thinking controls the ENVIRONMENT asks for, for a program that writes the run config itself (Autumn Natter) and cannot name them:
+    `STRATA_QWEN4_EFFORT=off|low|high|xhigh` becomes the config's `reasoning_effort` (the level of requests that name none; a request's own level still wins), and
+    `STRATA_QWEN4_THINK_BUDGET=N` becomes `reasoning_budget_tokens` (the most tokens a request may think before the server writes the wrap-up and lets the model answer; 0 = none).
+    A key the config names itself is never changed; a value that is not a level / a whole number is said once and ignored; any other model's config is returned as it is."""
+    import os
+    if not is_qwen4(cfg):
+        return cfg
+    from strata_control import qwen4_family
+    env = os.environ if env is None else env
+    out = dict(cfg)
+    word = str(env.get(EFFORT_ENV) or "").strip()
+    if word and cfg.get("reasoning_effort") in (None, ""):
+        level = qwen4_family.effort_of(word)
+        if level is None:
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: {EFFORT_ENV}={word!r} is not one of off, low, high, xhigh: ignored", flush=True)
+        else:
+            out["reasoning_effort"] = "none" if level == "off" else qwen4_family.EFFORT_TEMPLATE_VALUE.get(level, level)
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: thinking effort {level} from {EFFORT_ENV}", flush=True)
+    num = str(env.get(BUDGET_ENV) or "").strip()
+    if num and cfg.get("reasoning_budget_tokens") is None:
+        if num.isdigit():
+            out["reasoning_budget_tokens"] = int(num)
+            if announce and int(num):
+                print(f"[strata] Qwen4-35B-A3B: thinking budget {int(num)} tokens from {BUDGET_ENV}", flush=True)
+        elif announce:
+            print(f"[strata] Qwen4-35B-A3B: {BUDGET_ENV}={num!r} is not a whole number of tokens: ignored", flush=True)
+    return out
+
+
 def is_qwen4(cfg) -> bool:
     """The run config is Qwen4-35B-A3B's: its arch, or its engine reference."""
     if not isinstance(cfg, dict):

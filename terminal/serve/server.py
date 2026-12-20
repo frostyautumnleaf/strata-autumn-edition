@@ -10556,6 +10556,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         config_bytes = Path(a.config).read_bytes()
         cfg = parse_config_text(config_bytes.decode("utf-8-sig"), a.config)
     cfg = qwen4_kind.with_env_loop(cfg)                  # STRATA_QWEN4_LOOP (a file, or `on`): Loop for a run config that names none (a program that writes the config itself, Autumn Natter), the Loop key is the one switch
+    cfg = qwen4_kind.with_env_thinking(cfg)              # STRATA_QWEN4_EFFORT / STRATA_QWEN4_THINK_BUDGET: the thinking level and cap of requests that name none, from the environment (same reason)
     if a.config and str(cfg.get("backend") or "").lower() == "hip" and "gpu" not in cfg:    # 0.2.34: an AMD config that lost its card: the engine package says which card can run it (serve/hip_card_repair.py)
         from serve import hip_card_repair
         if hip_card_repair.repair_at_start(a.config, cfg):

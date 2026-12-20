@@ -57,6 +57,26 @@ class LoopFromEnvironment(unittest.TestCase):
         self.assertIs(K.with_env_loop(other, {K.LOOP_ENV: "on"}, announce=False), other)
 
 
+class ThinkingFromEnvironment(unittest.TestCase):
+    CFG = {"arch": F.ARCH, "effort": "high", "thinking": "on"}
+
+    def test_effort_and_budget_become_the_configs_defaults(self):
+        out = K.with_env_thinking(self.CFG, {K.EFFORT_ENV: "low", K.BUDGET_ENV: "900"}, announce=False)
+        self.assertEqual((out["reasoning_effort"], out["reasoning_budget_tokens"]), ("low", 900))
+
+    def test_off_is_none_and_bad_words_are_ignored(self):
+        self.assertEqual(K.with_env_thinking(self.CFG, {K.EFFORT_ENV: "off"}, announce=False)["reasoning_effort"], "none")
+        out = K.with_env_thinking(self.CFG, {K.EFFORT_ENV: "bogus", K.BUDGET_ENV: "many"}, announce=False)
+        self.assertNotIn("reasoning_effort", out)
+        self.assertNotIn("reasoning_budget_tokens", out)
+
+    def test_the_configs_own_keys_win_and_other_models_are_untouched(self):
+        out = K.with_env_thinking({**self.CFG, "reasoning_effort": "high", "reasoning_budget_tokens": 5}, {K.EFFORT_ENV: "low", K.BUDGET_ENV: "9"}, announce=False)
+        self.assertEqual((out["reasoning_effort"], out["reasoning_budget_tokens"]), ("high", 5))
+        other = {"arch": "muse-glimmer"}
+        self.assertIs(K.with_env_thinking(other, {K.EFFORT_ENV: "low"}, announce=False), other)
+
+
 class OwnBuildByName(unittest.TestCase):
     def test_quant_word_of_the_file_name(self):
         self.assertEqual(F.own_build_of_name("Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf"), "UD-Q8_K_XL")

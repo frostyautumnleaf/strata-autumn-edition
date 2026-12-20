@@ -113,3 +113,44 @@ class OwnBuildByName(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoopReportedInTheLog(unittest.TestCase):
+    """serve/loop_check.py: the line that says whether a model that was given a Loop file really runs looped."""
+    LOG = ("strata generate: loop adapter loaded (T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda cd_omega=1.000 cd_thinking=1(-2,248069)) "
+           "from /l/Qwen4-35B-A3B-Loop.safetensors\n")
+    ARGS = ["--native", "/m/q.gguf", "--loop-adapter", "/l/Qwen4-35B-A3B-Loop.safetensors", "--loop-passes", "2"]
+
+    def test_the_engines_info_and_log_agree(self):
+        from serve import loop_check as L
+        out = L.report(self.ARGS, {"loop_passes": "2"}, self.LOG)
+        self.assertEqual((out["state"], out["passes"]), ("on", 2))
+        self.assertTrue(out["line"].startswith("Loop: ON, verified."), out["line"])
+        self.assertIn("core layers 12..27 run 2 times", out["line"])
+
+    def test_a_loop_file_the_engine_did_not_take_is_not_running(self):
+        from serve import loop_check as L
+        out = L.report(self.ARGS, {"arch": "qwen4"}, "READY 8192\n")
+        self.assertEqual(out["state"], "off")
+        self.assertTrue(out["line"].startswith("Loop: NOT RUNNING."), out["line"])
+        self.assertIn("/l/Qwen4-35B-A3B-Loop.safetensors", out["line"])
+        self.assertEqual(L.report(self.ARGS, {"loop_passes": "1"}, "")["state"], "off")        # a single pass is no loop
+
+    def test_one_source_alone_is_on_but_not_verified(self):
+        from serve import loop_check as L
+        info_only = L.report(self.ARGS, {"loop_passes": "2"}, "")
+        self.assertEqual(info_only["state"], "on")
+        self.assertNotIn("verified", info_only["line"])
+        log_only = L.report(self.ARGS, {}, self.LOG)
+        self.assertEqual(log_only["state"], "on")
+        self.assertIn("no loop_passes", log_only["line"])
+
+    def test_another_file_than_the_named_one_is_said(self):
+        from serve import loop_check as L
+        out = L.report(["--loop-adapter", "/l/Other.safetensors"], {"loop_passes": "2"}, self.LOG)
+        self.assertIn("WARNING: the engine loaded /l/Qwen4-35B-A3B-Loop.safetensors, not /l/Other.safetensors", out["line"])
+
+    def test_no_loop_file_no_line(self):
+        from serve import loop_check as L
+        self.assertIsNone(L.report(["--native", "/m/q.gguf"], {"loop_passes": "2"}, self.LOG))
+        self.assertIsNone(L.report(None, None))

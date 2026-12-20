@@ -19,6 +19,25 @@ What was done and measured on 2026-12-20 on the remote PC (3 x RTX 3060 12 GB, t
 Costs of Loop on this model (3060s): VRAM about 11.2 GB on each card (the model fills them: use a context near 32K), decode about 38 tokens/s instead of 48 (the request-level
 `loop_passes=1` gives the single pass back at once), one request at a time, no draft layer.
 
+### Checking that Loop really runs
+
+The server's line "Looped transformer loops over each word twice" only says that a Loop file was asked for. Once the engine is ready, the server writes one more line that says what the
+engine did (`serve/loop_check.py`: the engine's INFO line `loop_passes` and its own `loop adapter loaded` line):
+
+```
+[strata] Loop: ON, verified. The engine loaded <file> (T=2 core=[12,28) coda=12 hooks=56 mode=dual_coda ...): core layers 12..27 run 2 times for every word.
+```
+
+or, when a Loop file is set and the engine reports no loop (an engine older than the Loop adapter, a file it ignored):
+
+```
+[strata] Loop: NOT RUNNING. A Loop file is set (<file>) but the engine reports loop_passes=nothing and its log has no "loop adapter loaded" line, so this model answers as a normal single-pass model. ...
+```
+
+`GET /health` carries the same as `"loop": {"state": "on" | "off", "passes": 2, "file": ..., "line": ...}`, only for a start that was given a Loop file. A Loop file that is
+on only by one of the two witnesses says so ("ON." without "verified"), and a different file than the one named is a WARNING in the line. Autumn Natter shows the line as the note of the start
+(a NOT RUNNING line as a problem in the chat).
+
 ## Thinking controls (existing server features, now also settable from the environment)
 
 | what | request field | config key | environment (this change) |
@@ -114,6 +133,7 @@ request with no extra fields decoded at 37.5 tokens/s.
 
 ## Files
 
+* `terminal/serve/loop_check.py`: the line above, called by the engine start in `serve/server.py`; `/health` carries its result (`loop`).
 * `terminal/serve/qwen4_kind.py`: `with_env_loop`, `with_env_thinking` (called by `serve/server.py` right after the config is read), tests in `terminal/serve/test_qwen4_loop_env.py`.
 * `terminal/strata_control/qwen4_family.py`: `own_build_of_name`.
 * The evaluation programs (not part of the engine): `tools/qwen4_eval/`.

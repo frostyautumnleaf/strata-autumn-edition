@@ -363,6 +363,7 @@ from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
+from serve import loop_check  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
@@ -1117,6 +1118,14 @@ class StrataEngine:
                     print(f"[strata] {left_out}", flush=True)
             else:
                 self.info.update(drafting.engine_info(args, start_log_text(log, log_start), drafting.take_note()))
+        except Exception:                               # noqa: BLE001 - a note must never stop a start
+            pass
+        self.loop_check = None                          # this start only (an attribute, not an INFO fact: the Monitor reads those as text)
+        try:                                            # a Loop file was given: say in the log whether the engine really runs looped (its INFO line and its own "loop adapter loaded" line)
+            looped = loop_check.report(args, self.info, start_log_text(log, log_start) if log else "")
+            if looped:
+                self.loop_check = looped
+                print(f"[strata] {looped['line']}", flush=True)
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
@@ -5258,6 +5267,11 @@ class Service:
             "code": "model_not_found",
         }
 
+    def loop_health(self) -> dict:
+        """{"loop": {"state": "on" | "off", "passes": N, "file": path, "line": text}} when the engine was started with a Loop file, else {} (serve/loop_check.py)."""
+        found = getattr(self.engine, "loop_check", None)
+        return {"loop": dict(found)} if isinstance(found, dict) else {}
+
     def reported_ctx(self) -> int:
         """The context the endpoints report (/v1/status, /v1/models, /props, /health, /slots, /metrics): the engine's,
         or the last one it reported while it restarts (max_context is 0 until READY, and a client that sizes its
@@ -8668,7 +8682,9 @@ def make_handler(svc: Service):
                                  "image_generation": svc.images is not None,
                                  "loaded": svc.loaded(), "service": "strata",
                                  # /v1/chat/completions renders `chat_template_kwargs.tools` and parses against `tools`
-                                 "chat_template_tools_override": True})
+                                 "chat_template_tools_override": True,
+                                 # present only when the engine was started with a Loop file: whether it really runs looped (serve/loop_check.py)
+                                 **svc.loop_health()})
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None

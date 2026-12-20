@@ -44,7 +44,7 @@ tensors, `DFLASH_TEST_REPS=R` times R rounds). A request's `mtp=0` also turns th
   `fc` + norm 1.000000 cosine; given the engine's own tensors layer 0's output matches to 3e-8 (every op: conv layout, rope, attention, ffn); the candidate sets, the
   lattice (cos 1.000000, max diff 0.07 on a range of -6..45) and the walk are identical. With random features the layer outputs drift from the fp32 reference (cos 0.9999 after
   layer 0, 0.93 after layer 4) from the int8 activation quantization of every mat-vec (0.2 to 0.8 % each), as in llama.cpp's own quantized products.
-* Real target features (acceptance) were NOT measured when this was written: see "Status".
+* Real Muse (Q4_K_XL on two 3060s, drafter on the third, temperature 0, 300 tokens, 2026-12-20): see "Measured".
 
 ## Speed (the multi-column mat-vec)
 
@@ -54,9 +54,25 @@ order, so results are bit for bit the same as the old kernels (checked on real Q
 and on a 12-row pass through the 4-layer Muse slice: every layer's trace equal; the programs are in `engine/src/gemma/checks/`). `GEMMA_MMVQ_OLD=1` brings the old kernels back. It also speeds up the model's own checking pass
 (1..16 rows) and the tail chunks of a prompt. A drafter round: 86 -> 41.5 ms on a 3060, 23.5 -> 11.2 ms on a 5070 Ti.
 
+## Measured (remote 3060s, real Muse)
+
+Plain decode is 9.7 tokens/s (about 102 ms a token). A round (drafter 42 ms + the model's pass over 1 + n rows) takes about 270 ms for 4 rows and 465 ms for 16, so drafting
+pays only above about 1.5 guesses taken per round (short drafts) to 4.5 tokens per round (16 rows).
+
+| prompt | fixed 15 guesses | adaptive (default) |
+|---|---|---|
+| code (prime function + tests) | 8.1 tokens per round, 17.4 tok/s | 7.0 per round, 17.9 tok/s (1.8x) |
+| math, step by step | 5.4 per round, 11.0 tok/s | 4.3 per round, 14.7 tok/s (1.5x) |
+| prose (sky is blue) | 2.8 per round, 6.0 tok/s | 11.2 tok/s (1.15x) |
+| story | 2.1 per round, 4.6 tok/s | 10.1 tok/s (1.04x) |
+
+The drafter's semantics were right the first time (no `DFLASH_EMBED_NORM` / `DFLASH_LOGIT_SCALE` needed). The serve loop therefore keeps a running mean of the guesses taken per round, asks
+for about 1.5x that many next, and where it falls under 1.5 runs 8 plain steps before trying again (`DFLASH_FIXED=1` turns this off). A fixed draft of 3 gave 8.8 tok/s on prose and 13.2
+on code, a confidence cutoff (`--dflash-min-p 0.35`) 8.7 and 17.5. Each request prints `[dflash] rounds, guesses, taken, ms` on stderr.
+Not checked: that the text equals plain decode's text token for token at temperature 0 (the 16-row pass sums in a different order than the 1-row pass, so small differences can occur).
+
 ## Status / not done
 
-* Acceptance rate and tokens per second with the real model: needs the three 3060 cards (the Muse server there must be stopped first).
 * The multi-column kernel is still at about a quarter of memory bandwidth at 16 columns; a tensor-core int8 kernel would raise the verify pass and the head again.
 * Autumn Air wiring (`prepare_gemma`: pass `--dflash` and `--dflash-gpu` when a `dflash-*.gguf` sits beside the model) and `--dflash` in `terminal/serve` are not done.
 * Only the plain DFlash2 selector variant is read; DFlash1 / DSpark / LiliCorr drafters are refused with a message.

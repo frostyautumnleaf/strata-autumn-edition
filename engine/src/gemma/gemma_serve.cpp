@@ -388,11 +388,20 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
                 bool over = false;
                 if (is_end(id_last)) { finish = "stop"; over = true; }
                 else if (made >= limit) over = true;
+                // How many guesses to ask for follows how many were taken lately: a round that checks n rows costs about as much as 1.5 + n/5 plain steps on the 3060s, so where
+                // fewer than ~1.5 guesses a round are right (prose), drafting is a loss and the model runs plain for a few steps, then tries a short draft again.
+                double df_ema = 2.0;
+                int df_skip = 0;
+                const bool df_adapt = !std::getenv("DFLASH_FIXED");
                 while (!over) {
                     if (in.stop.load()) { finish = "cancel"; break; }
                     const int pos0 = static_cast<int>(tok.size());       // where id_last goes
                     drafts.clear();
-                    const int want = std::min(K, limit - made - 1);
+                    int want = std::min(K, limit - made - 1);
+                    if (df_adapt) {
+                        if (df_skip > 0) { --df_skip; want = 0; }
+                        else want = std::min(want, std::max(2, static_cast<int>(std::ceil(df_ema * 1.5)) + 1));
+                    }
                     if (want > 0 && df->end() == pos0) {
                         const double td = now_s();
                         if (!df->draft(id_last, want, so.dflash_min_p, drafts, nullptr, err)) { proto("ERR dflash: %s", err.c_str()); return 1; }
@@ -419,6 +428,10 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
                     }
                     df_drafted += static_cast<long>(drafts.size());
                     ++df_rounds;
+                    if (df_adapt && !drafts.empty()) {
+                        df_ema = 0.7 * df_ema + 0.3 * static_cast<double>(i);
+                        if (df_ema < 1.5) { df_skip = 8; df_ema = 1.5; }
+                    }
                     for (int k = 0; k <= i; ++k) tok.push_back(ids[static_cast<size_t>(k)]);   // the inputs that were right: the last token and the guesses that were taken
                     if (stop_now) break;
                     const float* rows[16];

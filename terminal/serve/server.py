@@ -268,6 +268,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     profile_shape,
     read_engine_stage_log,
     sh_stream_warning,
+    out_of_memory_note,
     start_exit_note,
     start_failure_hint,
     start_log_marks,
@@ -1094,8 +1095,9 @@ class StrataEngine:
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
             if tail and lines and all(x.strip().startswith("[strata]") for x in lines):
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
+            memory_note = out_of_memory_note(short_reason, start_log_text(log, log_start)) if short_reason else ""
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
-                             start_failure_hint(log, log_start) + tail)
+                             start_failure_hint(log, log_start) + tail + memory_note)
         self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
         # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
         # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones

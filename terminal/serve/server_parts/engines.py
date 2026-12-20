@@ -264,6 +264,44 @@ def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
     return "\nthe engine log's last lines:\n" + "\n".join("  " + x for x in lines)
 
 
+GPU_HOLDERS_SHOWN = 4
+
+
+def gpu_holders_words() -> str:
+    """Which programs hold GPU memory right now, biggest first: "name (pid N) X.X GiB" (nvidia-smi's compute list, a
+    program on several cards counted once); "" when nvidia-smi is not there or nothing of any size holds memory."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    held: dict[int, list] = {}
+    for row in out.splitlines():
+        parts = [x.strip() for x in row.split(",")]
+        if len(parts) != 3 or not parts[0].isdigit() or not parts[2].isdigit():
+            continue
+        entry = held.setdefault(int(parts[0]), [re.split(r"[\\/]", parts[1])[-1] or parts[1], 0])
+        entry[1] += int(parts[2])
+    biggest = sorted(held.items(), key=lambda item: -item[1][1])[:GPU_HOLDERS_SHOWN]
+    return ", ".join(f"{name} (pid {pid}) {mib / 1024:.1f} GiB" for pid, (name, mib) in biggest if mib >= 256)
+
+
+def out_of_memory_note(reason: str, log_text: str) -> str:
+    """The plain last lines of the error of a start that ended because a card ran out of memory (the engine itself only
+    writes e.g. "native dense ... alloc blk.34.hc_attn_up.weight" and exits 1): what the engine counted, and which
+    programs hold the GPUs now.  It goes LAST in the error, where a tail of the server log shows it."""
+    counted = [re.sub(r"^(?:\[strata\]\s*)?strata generate: ", "", x.strip())
+               for x in log_text.splitlines() if "short of GPU memory: " in x][-2:]
+    note = "\nNot enough GPU memory: a card ran out of it while the engine loaded the model (" + reason + ")."
+    if counted:
+        note += "\n  The engine's own count: " + " / ".join(counted)
+    held = gpu_holders_words()
+    note += (f"\n  Programs holding GPU memory now: {held}. Stop them (nvidia-smi lists them) or choose a smaller model or context, then start again."
+             if held else
+             "\n  Stop what else uses the GPUs (nvidia-smi lists it) or choose a smaller model or context, then start again.")
+    return note
+
+
 # Windows NTSTATUS exit codes of a process the system ended (a crash, not an error the engine reported)
 _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
               0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",

@@ -1,0 +1,68 @@
+"""STRATA_QWEN4_LOOP: Loop for a run config that has no `qwen4_loop` key (a program that writes the config itself, Autumn Natter, starts the server with the variable set).
+
+    python -m unittest serve.test_qwen4_loop_env
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TERMINAL = Path(__file__).resolve().parents[1]
+if str(TERMINAL) not in sys.path:
+    sys.path.insert(0, str(TERMINAL))
+
+from serve import qwen4_kind as K  # noqa: E402
+from strata_control import qwen4_family as F  # noqa: E402
+
+
+class LoopFromEnvironment(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.loop = self.dir / F.LOOP_FILE
+        self.loop.write_bytes(b"x")
+        self.cfg = {"arch": F.ARCH, "args": ["--native", str(self.dir / "Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf")]}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def key(self, cfg, env):
+        return K.with_env_loop(cfg, env, announce=False).get(F.LOOP_CONFIG_KEY)
+
+    def test_a_file_named_is_used(self):
+        self.assertEqual(self.key(self.cfg, {K.LOOP_ENV: str(self.loop)}), str(self.loop))
+
+    def test_on_looks_beside_the_model(self):
+        self.assertEqual(self.key(self.cfg, {K.LOOP_ENV: "on"}), str(self.loop))
+
+    def test_on_looks_in_the_data_folder(self):
+        other = tempfile.TemporaryDirectory()
+        try:
+            (Path(other.name) / F.LOOP_FILE).write_bytes(b"x")
+            cfg = {"arch": F.ARCH, "args": ["--native", "/nowhere/m.gguf"]}
+            self.assertEqual(self.key(cfg, {K.LOOP_ENV: "1", "STRATA_DATA_DIR": other.name}), str(Path(other.name) / F.LOOP_FILE))
+        finally:
+            other.cleanup()
+
+    def test_off_unset_and_missing_leave_loop_off(self):
+        for env in ({}, {K.LOOP_ENV: ""}, {K.LOOP_ENV: "off"}, {K.LOOP_ENV: "0"}, {K.LOOP_ENV: str(self.dir / "none.safetensors")}):
+            self.assertIsNone(self.key(self.cfg, env), env)
+
+    def test_the_config_key_wins_and_other_models_are_untouched(self):
+        cfg = {**self.cfg, F.LOOP_CONFIG_KEY: "/mine/loop.safetensors"}
+        self.assertEqual(self.key(cfg, {K.LOOP_ENV: "on"}), "/mine/loop.safetensors")
+        other = {"arch": "muse-glimmer", "args": []}
+        self.assertIs(K.with_env_loop(other, {K.LOOP_ENV: "on"}, announce=False), other)
+
+
+class OwnBuildByName(unittest.TestCase):
+    def test_quant_word_of_the_file_name(self):
+        self.assertEqual(F.own_build_of_name("Swift-Qwen4-35B-A3B-Q8_K_XL-00001-of-00002.gguf"), "UD-Q8_K_XL")
+        self.assertEqual(F.own_build_of_name("mine-IQ3_XXS.gguf"), "UD-IQ3_XXS")
+        self.assertIsNone(F.own_build_of_name("model.gguf"))
+
+
+if __name__ == "__main__":
+    unittest.main()

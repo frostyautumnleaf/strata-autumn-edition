@@ -39,6 +39,54 @@ LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none o
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
+LOOP_ENV = "STRATA_QWEN4_LOOP"
+
+
+def loop_file_from_env(cfg: dict, env=None) -> str | None:
+    """The Loop file the ENVIRONMENT asks for, for a run config that has no `qwen4_loop` key: `STRATA_QWEN4_LOOP=<file>` names it, `STRATA_QWEN4_LOOP=on` (or 1, true, yes) looks for
+    Qwen4-35B-A3B-Loop.safetensors beside the model file, in a `loop` folder there, and in the data folder (STRATA_DATA_DIR); off / 0 / empty asks for nothing.  This is how a program that writes
+    the run config itself (Autumn Natter) gets Loop without a key of its own: whoever starts the server sets the variable.  None when the variable is not set, names no file, or the file is not there."""
+    import os
+    from strata_control import qwen4_family
+    env = os.environ if env is None else env
+    word = str(env.get(LOOP_ENV) or "").strip()
+    if not word or word.lower() in ("off", "0", "false", "no"):
+        return None
+    if word.lower() not in ("on", "1", "true", "yes"):
+        return word if Path(word).expanduser().is_file() else None
+    args = [str(a) for a in (cfg.get("args") or [])]
+    places = []
+    for flag in ("--native", "--model", "--gguf"):
+        if flag in args[:-1]:
+            model = Path(args[args.index(flag) + 1]).expanduser()
+            places += [model.parent, model.parent / "loop", model.parent.parent]
+    if env.get("STRATA_DATA_DIR"):
+        places += [Path(env["STRATA_DATA_DIR"]), Path(env["STRATA_DATA_DIR"]) / "loop"]
+    for place in places:
+        if (place / qwen4_family.LOOP_FILE).is_file():
+            return str(place / qwen4_family.LOOP_FILE)
+    return None
+
+
+def with_env_loop(cfg: dict, env=None, *, announce: bool = True) -> dict:
+    """`cfg` with the config's `qwen4_loop` key set from the environment (loop_file_from_env) when it names none; any other config as it is.  The key is the one switch of Loop, so the
+    sidecar flags, the draft layer rule and the server's `loop_passes=1` for requests with thinking off all follow from it."""
+    if not is_qwen4(cfg) or cfg.get("qwen4_loop"):
+        return cfg
+    import os
+    word = str((os.environ if env is None else env).get(LOOP_ENV) or "").strip()
+    if not word or word.lower() in ("off", "0", "false", "no"):
+        return cfg
+    found = loop_file_from_env(cfg, env)
+    if not found:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {LOOP_ENV}={word!r} names no Loop file that exists, so Loop stays off", flush=True)
+        return cfg
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: Loop from {LOOP_ENV}: {found}", flush=True)
+    return {**cfg, "qwen4_loop": found}
+
+
 def is_qwen4(cfg) -> bool:
     """The run config is Qwen4-35B-A3B's: its arch, or its engine reference."""
     if not isinstance(cfg, dict):

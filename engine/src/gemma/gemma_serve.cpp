@@ -447,6 +447,8 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0,
               use_mtp ? (" mtp_drafted=" + std::to_string(mtp_drafted) + " mtp_accepted=" + std::to_string(mtp_accepted)).c_str()
                       : use_df ? (" mtp_drafted=" + std::to_string(df_drafted) + " mtp_accepted=" + std::to_string(df_accepted) + " dflash_rounds=" + std::to_string(df_rounds) + " dflash_draft_ms=" + std::to_string(static_cast<long>(df_ms))).c_str() : "");
+        if (use_df) fprintf(stderr, "[dflash] %ld rounds, %ld guesses, %ld taken (%.2f tokens per round), drafter %.1f ms per round, %d tokens in %.0f ms\n", df_rounds, df_drafted, df_accepted,
+                            df_rounds ? static_cast<double>(made - 1) / static_cast<double>(df_rounds) : 0.0, df_rounds ? df_ms / static_cast<double>(df_rounds) : 0.0, made, decode_ms);
         if (std::getenv("GEMMA_TRACE")) fprintf(stderr, "[trace] picture work %.0f ms, prompt %d tokens (%d reused) read in %.0f ms, %d tokens in %.0f ms, since the line arrived %.0f ms\n", (t_req_pic) * 1000.0, T0, start, prompt_ms, made, decode_ms, (now_s() - t_line) * 1000.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
         (void)t_req;

@@ -26,7 +26,7 @@ set(CMAKE_CUDA_STANDARD 17)
 find_package(Threads REQUIRED)
 find_package(CUDAToolkit REQUIRED)
 
-add_executable(strata-gemma gemma_main.cpp gemma_gguf.cpp gemma_serve.cpp gemma_engine.cu gemma_kernels.cu gemma_gemm.cu gemma_vision.cu)
+add_executable(strata-gemma gemma_main.cpp gemma_gguf.cpp gemma_serve.cpp gemma_engine.cu gemma_kernels.cu gemma_gemm.cu gemma_vision.cu gemma_dflash.cu)
 target_compile_definitions(strata-gemma PRIVATE STRATA_GEMMA_VERSION="${GEMMA_VERSION}")
 target_link_libraries(strata-gemma PRIVATE Threads::Threads CUDA::cudart CUDA::cublas)
 target_compile_options(strata-gemma PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -lineinfo>)

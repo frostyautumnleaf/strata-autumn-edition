@@ -73,6 +73,12 @@ public:
     std::string describe() const;
     // dump hook: copy the hidden state after each layer of the next forward (host buffers n x n_embd), for debugging against a reference
     void set_trace(std::vector<std::vector<float>>* t);
+    // DFlash: the residual stream that ENTERS the named layers (what a drafter was trained on) of every forward call while capture is on, in host buffers: tap_rows(k) points at
+    // n x n_embd floats of layers[k] (n = the rows of the last forward call), valid until the next call
+    bool set_taps(const std::vector<int>& layers, std::string& err);
+    void capture_taps(bool on);
+    const float* tap_rows(int k) const;
+    const GgufFile& gguf() const;
 private:
     Engine();
     struct Impl;

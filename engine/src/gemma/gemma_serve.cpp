@@ -196,6 +196,14 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
     if (const size_t sl = base.find_last_of('/'); sl != std::string::npos) base = base.substr(sl + 1);
     proto("INFO engine=strata-gemma-serve-0 arch=%s backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 images=%d placement=%s%s", c.arch == Arch::Gemma4 ? "gemma4" : "muse-glimmer", base.c_str(), c.n_layers, V, chunk,
           vis ? 1 : 0, E.describe().c_str(), E.loop_info().c_str());
+    DFlash* df = so.dflash;
+    const int df_keep = df ? df->window() + 2 * df->block() + 64 : 0;   // the drafter reads this many positions back: older prompt rows are not captured
+    if (df) {
+        std::string terr;
+        if (!E.set_taps(df->taps(), terr)) { proto("ERR dflash: %s", terr.c_str()); return 1; }
+        if (df->taps().size() > 16) { proto("ERR dflash: too many tap layers"); return 1; }
+        fprintf(stderr, "[dflash] %s\n", df->describe().c_str());
+    }
     proto("READY %d stop", max_ctx);
     LineInput in;
     in.start();
@@ -245,6 +253,7 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
         int start = common;
         if (start > 0 && fed - start > E.rollback_slack()) start = 0;   // the sliding layers no longer hold the positions before `start`
         tok.assign(q.ids.begin(), q.ids.begin() + start);
+        if (df) df->rollback(start);
         if (start > 0) proto("RESUME %d", start);
         // ---- prefill
         const double t0 = now_s();
@@ -274,7 +283,14 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
                 }
             }
             if (pic_failed) break;
+            const bool tap_now = df && done + n > T0 - df_keep;
+            E.capture_taps(tap_now);
             if (!E.forward_h(emb.data(), ple.data(), n, done, last ? lg.data() : nullptr, false, last && E.has_mtp() ? hrow.data() : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (tap_now) {
+                const float* rows[16];
+                for (size_t k = 0; k < df->taps().size(); ++k) rows[k] = E.tap_rows(static_cast<int>(k));
+                if (!df->inject(rows, n, done, err)) { proto("ERR dflash: %s", err.c_str()); return 1; }
+            }
             for (int i = 0; i < n; ++i) tok.push_back(has_images && pr.row_of[done + i] >= 0 ? -2 - pr.row_of[done + i] : q.ids[done + i]);
             done += n;
             const double ms = (now_s() - t0) * 1000.0;
@@ -353,7 +369,67 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
                 }
             }
         }
-        while (!use_mtp && made < limit) {
+        const bool use_df = df && !use_mtp && q.mtp && limit > 1 && E.max_passes() <= 1;
+        long df_drafted = 0, df_accepted = 0, df_rounds = 0;
+        double df_ms = 0;
+        if (use_df) {
+            // Draft, check, keep (as MTP above): the drafter guesses a block after the last token, one pass of the model over [last token, guesses] gives its own distribution at each
+            // of those positions, each token is drawn from it as without drafting, and a guess only decides whether the next row is already computed.  The rows of the model's
+            // layers that the drafter reads are captured on that pass; the ones of the inputs that were right go to the drafter as context.
+            const int K = std::max(1, std::min(so.dflash_draft, df->block() - 1)), En = c.n_embd;
+            std::vector<float> lgs(static_cast<size_t>(K + 1) * V), embv;
+            std::vector<int> ids, drafts;
+            auto is_end = [&](int t) { for (const int e : so.eos) if (e == t) return true; return false; };
+            if (!finite_row(lg.data(), V)) finish = "nonfinite";
+            else {
+                int id_last = pick(lg.data(), V, q, rng);
+                ++made;
+                proto("T %d", id_last);
+                bool over = false;
+                if (is_end(id_last)) { finish = "stop"; over = true; }
+                else if (made >= limit) over = true;
+                while (!over) {
+                    if (in.stop.load()) { finish = "cancel"; break; }
+                    const int pos0 = static_cast<int>(tok.size());       // where id_last goes
+                    drafts.clear();
+                    const int want = std::min(K, limit - made - 1);
+                    if (want > 0 && df->end() == pos0) {
+                        const double td = now_s();
+                        if (!df->draft(id_last, want, so.dflash_min_p, drafts, nullptr, err)) { proto("ERR dflash: %s", err.c_str()); return 1; }
+                        df_ms += (now_s() - td) * 1000.0;
+                    }
+                    const int n = 1 + static_cast<int>(drafts.size());
+                    ids.assign(1, id_last);
+                    ids.insert(ids.end(), drafts.begin(), drafts.end());
+                    embv.resize(static_cast<size_t>(n) * En);
+                    E.capture_taps(true);
+                    if (!E.embed(ids.data(), n, embv.data(), err) || !E.forward_h(embv.data(), ids.data(), n, pos0, lgs.data(), true, nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+                    int i = 0, s_tok = 0;
+                    bool stop_now = false;
+                    for (;; ++i) {
+                        const float* row = lgs.data() + static_cast<size_t>(i) * V;
+                        if (!finite_row(row, V)) { finish = "nonfinite"; stop_now = true; break; }
+                        s_tok = pick(row, V, q, rng);
+                        ++made;
+                        proto("T %d", s_tok);
+                        if (is_end(s_tok)) { finish = "stop"; stop_now = true; break; }
+                        if (made >= limit) { stop_now = true; break; }
+                        if (i < static_cast<int>(drafts.size()) && s_tok == drafts[static_cast<size_t>(i)]) { ++df_accepted; continue; }
+                        break;
+                    }
+                    df_drafted += static_cast<long>(drafts.size());
+                    ++df_rounds;
+                    for (int k = 0; k <= i; ++k) tok.push_back(ids[static_cast<size_t>(k)]);   // the inputs that were right: the last token and the guesses that were taken
+                    if (stop_now) break;
+                    const float* rows[16];
+                    for (size_t k = 0; k < df->taps().size(); ++k) rows[k] = E.tap_rows(static_cast<int>(k));
+                    if (!df->inject(rows, i + 1, pos0, err)) { proto("ERR dflash: %s", err.c_str()); return 1; }
+                    id_last = s_tok;
+                }
+            }
+            E.capture_taps(false);
+        }
+        while (!use_mtp && !use_df && made < limit) {
             if (!finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
             const int next = pick(lg.data(), V, q, rng);
             ++made;
@@ -369,7 +445,8 @@ int run_serve(Engine& E, const std::string& model, const ServeOpts& so_in) {
         const double decode_ms = (now_s() - t1) * 1000.0;
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f%s", made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0,
-              use_mtp ? (" mtp_drafted=" + std::to_string(mtp_drafted) + " mtp_accepted=" + std::to_string(mtp_accepted)).c_str() : "");
+              use_mtp ? (" mtp_drafted=" + std::to_string(mtp_drafted) + " mtp_accepted=" + std::to_string(mtp_accepted)).c_str()
+                      : use_df ? (" mtp_drafted=" + std::to_string(df_drafted) + " mtp_accepted=" + std::to_string(df_accepted) + " dflash_rounds=" + std::to_string(df_rounds) + " dflash_draft_ms=" + std::to_string(static_cast<long>(df_ms))).c_str() : "");
         if (std::getenv("GEMMA_TRACE")) fprintf(stderr, "[trace] picture work %.0f ms, prompt %d tokens (%d reused) read in %.0f ms, %d tokens in %.0f ms, since the line arrived %.0f ms\n", (t_req_pic) * 1000.0, T0, start, prompt_ms, made, decode_ms, (now_s() - t_line) * 1000.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
         (void)t_req;

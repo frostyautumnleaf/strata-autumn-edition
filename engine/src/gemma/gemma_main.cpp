@@ -5,6 +5,7 @@
 #include "gemma_vision.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,7 +32,8 @@ static std::vector<int> read_ids(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
-    std::string model, tokens, logits_out, trace_out, image_test;
+    std::string model, tokens, logits_out, trace_out, image_test, dflash_file;
+    int dflash_gpu = -1, dflash_test = 0;
     Options o;
     bool serve = false, info = false, bench = false;
     int gen = 0;
@@ -51,6 +53,11 @@ int main(int argc, char** argv) {
         else if (a == "--mtp" || a == "--mtp-file") o.mtp_file = next();
         else if (a == "--mtp-min-p") so.mtp_min_p = static_cast<float>(std::atof(next().c_str()));
         else if (a == "--mtp-draft") o.mtp_draft = std::max(1, std::min(8, std::atoi(next().c_str())));
+        else if (a == "--dflash") dflash_file = next();
+        else if (a == "--dflash-gpu") dflash_gpu = std::atoi(next().c_str());
+        else if (a == "--dflash-draft") so.dflash_draft = std::max(1, std::min(15, std::atoi(next().c_str())));
+        else if (a == "--dflash-min-p") so.dflash_min_p = static_cast<float>(std::atof(next().c_str()));
+        else if (a == "--dflash-selftest") dflash_test = std::atoi(next().c_str());   // N: N random context rows through the drafter (needs --dflash and --model; DFLASH_DUMP=DIR keeps its tensors)
         else if (a == "--lora-scale") o.lora_scale = static_cast<float>(std::atof(next().c_str()));
         else if (a == "--serve") serve = true;
         else if (a == "--info") info = true;
@@ -84,6 +91,42 @@ int main(int argc, char** argv) {
         fclose(fo);
         return 0;
     }
+    if (dflash_test > 0) {
+        auto f = GgufFile::open(model, err);
+        ModelCfg c;
+        if (!f || !read_config(*f, c, err)) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
+        auto d = DFlash::create(dflash_file, *f, c.n_embd, c.n_vocab, dflash_gpu >= 0 ? dflash_gpu : 0, err);
+        if (!d) { fprintf(stderr, "strata-gemma: --dflash: %s\n", err.c_str()); return 1; }
+        const int N = dflash_test, E = c.n_embd, nt = static_cast<int>(d->taps().size());
+        std::vector<std::vector<float>> feats(static_cast<size_t>(nt), std::vector<float>(static_cast<size_t>(N) * E));
+        uint64_t sd = 0x9E3779B97F4A7C15ull;
+        auto rnd = [&]() { sd ^= sd << 13; sd ^= sd >> 7; sd ^= sd << 17; return static_cast<double>(sd >> 11) / 9007199254740992.0; };
+        for (auto& v : feats) for (auto& x : v) { const double u1 = std::max(rnd(), 1e-12), u2 = rnd(); x = static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2)); }
+        if (const char* dd = std::getenv("DFLASH_DUMP")) { FILE* fo = fopen((std::string(dd) + "/feats.bin").c_str(), "wb"); for (auto& v : feats) fwrite(v.data(), 4, v.size(), fo); fclose(fo); }
+        std::vector<const float*> rows;
+        for (auto& v : feats) rows.push_back(v.data());
+        if (!d->inject(rows.data(), N, 0, err)) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
+        const int id = std::getenv("DFLASH_TEST_ID") ? std::atoi(std::getenv("DFLASH_TEST_ID")) : 1000;
+        std::vector<int> out;
+        std::vector<float> conf;
+        if (!d->draft(id, 15, 0.f, out, &conf, err)) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
+        printf("inject %d rows: %.1f ms, draft: %.1f ms\n", N, d->last_inject_ms(), d->last_draft_ms());
+        if (const char* rp = std::getenv("DFLASH_TEST_REPS")) {   // steady-state timing
+            const int reps = std::atoi(rp);
+            double t_in = 0, t_dr = 0;
+            for (int r = 0; r < reps; ++r) {
+                d->rollback(N - 4);
+                if (!d->inject(rows.data(), 4, N - 4, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                t_in += d->last_inject_ms();
+                if (!d->draft(id, 15, 0.f, out, &conf, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+                t_dr += d->last_draft_ms();
+            }
+            printf("steady state over %d rounds: inject(4 rows) %.2f ms, draft %.2f ms\n", reps, t_in / reps, t_dr / reps);
+        }
+        for (size_t i = 0; i < out.size(); ++i) printf("%d(%.3f) ", out[i], conf[i]);
+        printf("\n");
+        return 0;
+    }
     if (info) {
         auto f = GgufFile::open(model, err);
         ModelCfg c;
@@ -94,6 +137,15 @@ int main(int argc, char** argv) {
     auto eng = Engine::create(model, o, err);
     if (!eng) { fprintf(stderr, "strata-gemma: %s\n", err.c_str()); return 1; }
     fprintf(stderr, "strata-gemma: loaded (%s)\n", eng->describe().c_str());
+    std::unique_ptr<DFlash> dflash;
+    if (!dflash_file.empty()) {
+        const ModelCfg& mc = eng->cfg();
+        const int gpu = dflash_gpu >= 0 ? dflash_gpu : (o.gpus.empty() ? 0 : o.gpus.back());
+        dflash = DFlash::create(dflash_file, eng->gguf(), mc.n_embd, mc.n_vocab, gpu, err);
+        if (!dflash) { fprintf(stderr, "strata-gemma: --dflash: %s\n", err.c_str()); return 1; }
+        fprintf(stderr, "strata-gemma: drafter loaded (%s)\n", dflash->describe().c_str());
+        so.dflash = dflash.get();
+    }
     if (serve) return run_serve(*eng, model, so);
     const ModelCfg& c = eng->cfg();
     if (bench) {

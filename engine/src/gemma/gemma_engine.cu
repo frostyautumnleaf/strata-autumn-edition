@@ -122,6 +122,9 @@ struct Engine::Impl {
     Options o;
     std::vector<Gpu> g;
     std::vector<std::vector<float>>* trace = nullptr;
+    std::vector<int> taps;               // DFlash: target layers whose input rows are captured
+    std::vector<float*> tap_host;        // pinned, chunk x n_embd floats each
+    bool tap_on = false;
     double last_ms = 0;
     std::string info;
     const TensorInfo *tok = nullptr, *ple_tab = nullptr;
@@ -561,6 +564,7 @@ struct Engine::Impl {
         };
         for (int il = gp.l0; il < gp.l1; ++il) {
             if (run_T < loop_T && !is_copy.empty() && is_copy[il]) continue;
+            if (tap_on) for (size_t k = 0; k < taps.size(); ++k) if (taps[k] == il) CKV(cudaMemcpyAsync(tap_host[k], gp.x, static_cast<size_t>(n) * E * 4, cudaMemcpyDeviceToHost, s));
             const LayerW& L = gp.L[il - gp.l0];
             if (L.gate_mix) CKV(cudaMemcpyAsync(gp.xin, gp.x, static_cast<size_t>(n) * E * 4, cudaMemcpyDeviceToDevice, s));
             const int hd = c.head_dim[il], QD = H * hd, KD = KVH * hd, FF = c.n_ff[il];
@@ -708,6 +712,7 @@ struct Engine::Impl {
 Engine::Engine() : p_(new Impl) {}
 Engine::~Engine() {
     if (!p_) return;
+    for (float* h : p_->tap_host) cudaFreeHost(h);
     for (auto& gp : p_->g) {
         cudaSetDevice(gp.dev);
         for (void* a : gp.allocs) cudaFree(a);
@@ -722,6 +727,22 @@ int Engine::device() const { return p_->g.empty() ? 0 : p_->g[0].dev; }
 int Engine::rollback_slack() const { return std::max(p_->o.chunk, 4096) - 0; }
 std::string Engine::describe() const { return p_->info; }
 void Engine::set_trace(std::vector<std::vector<float>>* t) { p_->trace = t; }
+bool Engine::set_taps(const std::vector<int>& layers, std::string& err) {
+    for (float* h : p_->tap_host) cudaFreeHost(h);
+    p_->tap_host.clear();
+    p_->taps.clear();
+    for (int il : layers) if (il < 0 || il >= p_->c.n_layers) { err = "tap layer " + std::to_string(il) + " is outside the model's " + std::to_string(p_->c.n_layers) + " layers"; return false; }
+    for (size_t k = 0; k < layers.size(); ++k) {
+        float* h = nullptr;
+        CK(cudaHostAlloc(&h, static_cast<size_t>(p_->o.chunk) * p_->c.n_embd * 4, cudaHostAllocPortable));
+        p_->tap_host.push_back(h);
+    }
+    p_->taps = layers;
+    return true;
+}
+void Engine::capture_taps(bool on) { p_->tap_on = on && !p_->taps.empty(); }
+const float* Engine::tap_rows(int k) const { return k >= 0 && k < static_cast<int>(p_->tap_host.size()) ? p_->tap_host[static_cast<size_t>(k)] : nullptr; }
+const GgufFile& Engine::gguf() const { return *p_->f; }
 bool Engine::set_passes(int n) {
     Impl& p = *p_;
     if (!p.lf) return false;

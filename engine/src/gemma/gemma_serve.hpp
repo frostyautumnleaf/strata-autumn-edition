@@ -7,6 +7,7 @@
 //   errors:               ERR <text>
 // Only protocol lines go to stdout; everything else goes to stderr.  The tokenizer and the chat template stay in Python (ids in, ids out).
 #pragma once
+#include "gemma_dflash.hpp"
 #include "gemma_engine.hpp"
 
 #include <string>
@@ -21,6 +22,9 @@ struct ServeOpts {
     int image_min_tokens = 0, image_max_tokens = 1120;
     int image_token = 258880, image_begin = 255999, image_end = 258882;   // Gemma 4: <|image|>, <|image>, <image|>
     float mtp_min_p = 0.f;           // MTP: a drafted token whose probability (by the drafter) is below this ends the round's drafting
+    DFlash* dflash = nullptr;        // Muse-Glimmer's DFlash2 drafter (--dflash): guesses a block of tokens per round, the model checks them in one pass
+    int dflash_draft = 15;           // tokens it may guess per round (block size - 1 at most)
+    float dflash_min_p = 0.f;        // the walk stops at a step whose confidence is below this
 };
 
 int run_serve(Engine& e, const std::string& model, const ServeOpts& so);

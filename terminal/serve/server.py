@@ -365,6 +365,7 @@ from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import loop_check  # noqa: E402
+from serve import keep_warm  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
 from serve import hy4_kind  # noqa: E402
@@ -4877,6 +4878,7 @@ class Service:
         self.max_queue: int | None = None
         self.queue_timeout_s: float | None = None
         self.admission_reserved = 0
+        self.warm = None                                # serve/keep_warm.py: keeps the cards out of idle for a while after a request
         self.admission_rejected = 0
         self.queue_timeouts = 0
         self.client_disconnect_cancels = 0
@@ -5062,12 +5064,18 @@ class Service:
                 self.admission_rejected += 1
                 return False
             self.admission_reserved += 1
-            return True
+        warm = getattr(self, "warm", None)
+        if warm is not None:
+            warm.arrive()                                   # the cards are the engine's now: the keep-warm pulse stops (serve/keep_warm.py)
+        return True
 
     def release_inference(self) -> None:
         with self.admission_changed:
             self.admission_reserved -= 1
             self.admission_changed.notify_all()
+        warm = getattr(self, "warm", None)
+        if warm is not None:
+            warm.leave()
 
     def note_client_disconnect(self, cancel: threading.Event) -> None:
         """Cancel once; count only work that was still queued or active when the client left."""
@@ -11084,6 +11092,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
     svc.backend = telemetry_backend
+    if a.engine == "strata":                            # the cards stay out of their idle power state for a while after a request (serve/keep_warm.py)
+        svc.warm = keep_warm.for_service(svc, cfg, telemetry_backend)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time

@@ -1106,6 +1106,13 @@ if(STRATA_BUILD_GEMMA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/gemma/CMakeLis
   add_subdirectory(src/gemma gemma)
 endif()
 
+# ---- strata-qwen3vl: Qwen3 / Qwen3-VL 32B from ComfyUI's int8 safetensors files (src/qwen3vl: CUDA, every layer split over 1-8 cards, host-memory exchange) ----
+# OFF by default.  A standalone project: `cmake -S engine/src/qwen3vl -B build-qwen3vl`, or turn this on to build it inside the engine tree.  No existing target depends on it.
+option(STRATA_BUILD_QWEN3VL "Build strata-qwen3vl: Qwen3-VL 32B from int8 ConvRot safetensors, split over the cards (Linux, CUDA)" OFF)
+if(STRATA_BUILD_QWEN3VL AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen3vl/CMakeLists.txt")
+  add_subdirectory(src/qwen3vl qwen3vl)
+endif()
+
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----
 # OFF by default so existing CI presets stay unchanged; unified CMake build alongside strata / strata-q36 / strata-split / strata-inkling.
 option(STRATA_BUILD_HY4 "Build strata-hy4: Tencent Hy4-Flash .strata engine (CUDA or HIP)" OFF)

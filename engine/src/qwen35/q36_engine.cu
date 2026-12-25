@@ -4950,9 +4950,11 @@ struct ImgReq {
 /// order) and lays the pictures over the prompt's <|image_pad|> runs.  Positions as mtmd's: text counts up by one; a
 /// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or
 /// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
+/// A record 'SVE2' holds some of a picture's tokens (serve/changed_parts.py): after the header their n places (int32 y * nx + x,
+/// ascending), then their rows.  Each takes the position of its place, and the text goes on as after the whole picture.
 std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
                          const std::vector<uint64_t>& keys, ImgReq& r) {
-    struct Img { int64_t n, nx, ny; size_t off; };
+    struct Img { int64_t n, nx, ny; size_t off; std::vector<int32_t> at; };   // at: the places of a picture that is not whole
     std::vector<Img> imgs;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return "cannot open " + path;
@@ -4961,15 +4963,22 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
         int32_t hdr[5];
         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
         if (got == 0) break;
-        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 || (int64_t) hdr[2] * hdr[3] != hdr[1] ||
-            hdr[4] != (int32_t) n_embd) {
+        const bool part = got == 5 && hdr[0] == 0x32455653;
+        if (got != 5 || (hdr[0] != 0x31455653 && !part) || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+            (part ? (int64_t) hdr[2] * hdr[3] < hdr[1] : (int64_t) hdr[2] * hdr[3] != hdr[1]) || hdr[4] != (int32_t) n_embd) {
             ve = "bad embeddings file (expected strata-vision records of width " + std::to_string((long long) n_embd) + ")";
             break;
+        }
+        std::vector<int32_t> at(part ? (size_t) hdr[1] : 0);
+        if (part) {
+            bool ok = std::fread(at.data(), sizeof(int32_t), at.size(), f) == at.size();
+            for (size_t j = 0; ok && j < at.size(); ++j) ok = at[j] > (j ? at[j - 1] : -1) && at[j] < (int64_t) hdr[2] * hdr[3];
+            if (!ok) { ve = "bad embeddings file (the places of a picture's parts)"; break; }
         }
         const size_t off = r.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
         r.rows.resize(off + cnt);
         if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+        imgs.push_back({hdr[1], hdr[2], hdr[3], off, std::move(at)});
     }
     std::fclose(f);
     if (!ve.empty()) return ve;
@@ -4991,6 +5000,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
         {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
             const int64_t grid[3] = {im.n, im.nx, im.ny};
             h = fnv1a(grid, sizeof grid);
+            if (!im.at.empty()) h = fnv1a(im.at.data(), im.at.size() * sizeof(int32_t), h);
             if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
             else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
         }
@@ -5000,7 +5010,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
                 return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                        " rows but fewer <|image_pad|> tokens";
         for (int64_t j = 0; j < im.n; ++j) {
-            const int64_t y = j / im.nx, x = j % im.nx;
+            const int64_t c = im.at.empty() ? j : im.at[(size_t) j], y = c / im.nx, x = c % im.nx;
             put(i + j, p, p + y, p + x);
             r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
         }
@@ -5618,6 +5628,7 @@ struct Serve {
 
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        if (E.vision) std::printf("INFO picture_parts=1\n");   // 'SVE2' records (build_images)
         if (E.expert_info.experts > 0) std::fputs(strata::qwen35::expert_info_line(E.expert_info).c_str(), stdout);   // #5012
         std::printf("READY %d stop\n", E.ctx);
         std::fflush(stdout);

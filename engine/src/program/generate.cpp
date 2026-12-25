@@ -19589,6 +19589,7 @@ int main(int argc, char** argv) {
             }
 #endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
+            if (o.vision) std::printf("INFO picture_parts=1\n");   // 'SVE2' records (GENI)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
@@ -19955,6 +19956,8 @@ int main(int argc, char** argv) {
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
+        // A record 'SVE2' holds some of an image's tokens (serve/changed_parts.py, INFO picture_parts=1): after the header
+        // their n places (int32 y * nx + x, ascending), then their rows; each takes the position of its place.
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
         std::vector<float> img_rows;
@@ -24436,7 +24439,7 @@ int main(int argc, char** argv) {
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
-                    struct Img { int64_t n, nx, ny; size_t off; };
+                    struct Img { int64_t n, nx, ny; size_t off; std::vector<int32_t> at; };   // at: the places of an image that is not whole
                     std::vector<Img> imgs;
                     img_rows.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
@@ -24445,16 +24448,25 @@ int main(int argc, char** argv) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
                         if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
-                            (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
+                        const bool part = got == 5 && hdr[0] == 0x32455653;
+                        if (got != 5 || (hdr[0] != 0x31455653 && !part) || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                            (part ? (int64_t) hdr[2] * hdr[3] < hdr[1] : (int64_t) hdr[2] * hdr[3] != hdr[1]) ||
+                            hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
+                        std::vector<int32_t> at(part ? (size_t) hdr[1] : 0);
+                        if (part) {
+                            bool ok = std::fread(at.data(), sizeof(int32_t), at.size(), f) == at.size();
+                            for (size_t j = 0; ok && j < at.size(); ++j)
+                                ok = at[j] > (j ? at[j - 1] : -1) && at[j] < (int64_t) hdr[2] * hdr[3];
+                            if (!ok) { ve = "bad embeddings file (the places of an image's parts)"; break; }
+                        }
                         const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
-                        imgs.push_back({hdr[1], hdr[2], hdr[3], off});
+                        imgs.push_back({hdr[1], hdr[2], hdr[3], off, std::move(at)});
                     }
                     if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
@@ -24466,6 +24478,7 @@ int main(int argc, char** argv) {
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
+                            if (!im.at.empty()) h = fnv1a(im.at.data(), im.at.size() * sizeof(int32_t), h);
                             if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
@@ -24477,7 +24490,7 @@ int main(int argc, char** argv) {
                                 ve = "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
                                      " rows but fewer <|image_pad|> tokens";
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
-                            const int64_t y = j / im.nx, x = j % im.nx;
+                            const int64_t c = im.at.empty() ? j : im.at[(size_t) j], y = c / im.nx, x = c % im.nx;
                             put(i + j, p, p + y, p + x);
                             row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }

@@ -365,6 +365,7 @@ from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import loop_check  # noqa: E402
+from serve import changed_parts  # noqa: E402
 from serve import keep_warm  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
 from serve import lastrun  # noqa: E402
@@ -4851,6 +4852,9 @@ class Service:
         # automatically route non-thinking requests (enable_thinking=false) to stock single-pass (loop_passes=1)
         # unless the request explicitly sets loop_passes.
         self.loop_direct_t1 = False
+        # Opt-in (--changed-parts / "changed_parts": true): serve/changed_parts.py
+        self.changed_parts = False
+        self.changed_parts_told = False
         self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
         self.config_path = None                         # #564: the run config the web page's Settings view edits
         self.config_lock = threading.Lock()
@@ -6251,6 +6255,34 @@ class Service:
             raise ValueError("the prompt and its images do not match")
         return out
 
+    def _plan_parts(self, messages, fetched=None) -> list | None:
+        """--changed-parts: takes the frames that repeat out of the messages' videos, and says what of each picture goes into the prompt
+        (serve/changed_parts.py plan), or None: every picture whole.  Needs Strata's picture reader; parts of a screenshot also need an
+        engine that places them (INFO picture_parts=1)."""
+        if not self.changed_parts or not isinstance(self.vision, Vision) or not images_of(messages):
+            return None
+        info = getattr(self.engine, "info", None) or {}
+        can = info.get("picture_parts") == 1
+        if info and not can and not self.changed_parts_told:
+            self.changed_parts_told = True
+            print("[strata] changed_parts: this engine cannot place a part of a picture (a Qwen engine built again can): screenshots go whole, "
+                  "only the frames of a video that repeat are left out", flush=True)
+
+        def bytes_of(source):
+            source = (fetched or {}).get(source, source) if isinstance(source, str) else source
+            if isinstance(source, str) and source.startswith(("http://", "https://")):
+                return None                                    # not downloaded yet: whole
+            try:
+                return self.vision._bytes_of(source)
+            except (ValueError, OSError):
+                return None                                    # the reader says what is wrong with it
+        t0, before = time.perf_counter(), len(images_of(messages))
+        marks = changed_parts.plan(messages, bytes_of, parts=can)
+        if before > len(images_of(messages)):
+            print(f"[strata] changed_parts: {before - len(images_of(messages))} of {before} pictures look the same as another and are left out "
+                  f"(compared in {(time.perf_counter() - t0) * 1000:.0f} ms)", flush=True)
+        return marks
+
     def count_prompt(self, messages, tools, kwargs, req=None) -> tuple[int, bool]:
         """-> (tokens, pictures_counted): the size of the prompt prepare() would build for these messages.  The
         pictures are encoded as for the request itself (the encodes are cached, so the request reuses them), and each
@@ -6261,6 +6293,7 @@ class Service:
             self._read_videos(messages, req)        # a video counts as the pictures of its frames
         except (ValueError, OSError, RuntimeError):
             unread = True
+        marks = None if unread else self._plan_parts(messages)
         ids = self.encode_prompt(messages, tools, kwargs, store=False)
         if unread:
             return len(ids), False
@@ -6290,6 +6323,8 @@ class Service:
             finally:
                 if not cached:
                     self.fifo.release()
+            if marks is not None:
+                encoded = [(path, changed_parts.tokens(path, n, mark)) for (path, n), mark in zip(encoded, marks)]
             return len(self._expand_pictures(ids, encoded)), True
         except (ValueError, OSError, RuntimeError) as error:
             print(f"[strata] count_tokens: the pictures could not be counted ({error})", flush=True)
@@ -6419,6 +6454,7 @@ class Service:
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         self._read_videos(messages, req, cancel)
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+        marks = self._plan_parts(messages, fetched)
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
@@ -6509,6 +6545,13 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
+                if marks is not None:
+                    read = encoded      # (the reader's own files stay whole; a request's cut ones are copied into its file below and go with this folder)
+                    folder = Path(tempfile.mkdtemp(prefix="parts-", dir=self.vision.dir))
+                    retained.callback(shutil.rmtree, folder, ignore_errors=True)
+                    encoded = [changed_parts.cut(path, n, mark, folder) for (path, n), mark in zip(read, marks)]
+                    print(f"[strata] changed_parts: {sum(n for _p, n in encoded)} of the {sum(n for _p, n in read)} tokens of {len(read)} pictures "
+                          "go into the prompt", flush=True)
                 ids = self._expand_pictures(ids, encoded)
             ctx = self.engine.max_context
             if ctx <= 0:
@@ -10547,6 +10590,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="looped adapter (opt-in): automatically run non-thinking requests (enable_thinking=false) with "
                          "stock single-pass (loop_passes=1) unless the request explicitly sets loop_passes "
                          "(also \"loop_direct_t1\": true in the config)")
+    ap.add_argument("--changed-parts", action="store_true",
+                    help="of a screen the model has already seen, put only what changed in the prompt: the frames of a video that repeat are left "
+                         "out, a later screenshot of a conversation carries its changed parts and a quarter of the rest (opt-in; also "
+                         "\"changed_parts\": true in the config, or --changed-parts among its \"args\"; docs/CHANGED_PARTS.md)")
     launch_args = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     if a.engine == "strata" and (_rt := rttime_limit_note()):   # #3238: say it before the first unexplained -9
@@ -10634,6 +10681,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             ap.error("--batch-groups conflicts with the saved engine args")
         cfg["args"] = [*cfg["args"], "--batch-groups", a.batch_groups]
     lift_reasoning_effort_arg(cfg)
+    changed_parts.lift_arg(cfg)
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
     if a.split_serve is not None:
@@ -11045,6 +11093,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)
+    cfg_parts = cfg.get(changed_parts.KEY)
+    if cfg_parts is not None and not isinstance(cfg_parts, bool):
+        raise SystemExit(f'[strata] config "changed_parts" must be true or false, not {cfg_parts!r}')
+    svc.changed_parts = bool(a.changed_parts or cfg_parts)
+    if svc.changed_parts:
+        print("[strata] changed_parts: of a screen the model has already seen, only what changed goes into the prompt", flush=True)
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
         try:

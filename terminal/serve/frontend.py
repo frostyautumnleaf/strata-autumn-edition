@@ -415,7 +415,8 @@ def _parts_of(content):
         if not isinstance(part, dict):
             continue
         if part.get("type") in IMAGE_PARTS:
-            items.append({"type": "image", "source": _image_source(part)})
+            items.append({"type": "image", "source": _image_source(part),
+                          **({"full": True} if part.get("strata_full") is True else {})})      # serve/changed_parts.py
         elif _video.is_video(part):
             items.append({"type": "video", "source": _video.source_of(part), "options": _video.part_options(part),
                           **({"frames": _video.frames_of(part)} if part.get("type") in _video.FRAME_PARTS else {})})

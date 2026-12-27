@@ -102,6 +102,8 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    /// The table as the kernels read it (GGUF rows), on the card or a device alias of main memory (strata/live).
+    const void* data() const { return dev_; }
     /// The table was placed in VRAM (STRATA_EMBED_VRAM=1, or the pinned / alias fallbacks) rather than mapped.
     bool in_vram() const { return dev_ != nullptr && host_ == nullptr; }
 

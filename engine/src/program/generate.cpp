@@ -187,6 +187,8 @@
 #endif
 #include "strata/program/pipe_probe.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/live/desk.hpp"
+#include "strata/live/seen.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/lora_gguf.hpp"
@@ -7112,6 +7114,21 @@ int main(int argc, char** argv) {
         if (!load_control_vectors(o, g, cvec_summary, cvec_digest, ce)) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
+        }
+    }
+    // STRATA_LIVE=1 (docs/LIVE_WEIGHTS.md): the LIVE commands can look into the model and change it.  A vector of zeros follows
+    // every layer, so that a direction can be put there later and every layer's state is whole when a trace copies it.
+    const bool live_on = [] { const char* v = std::getenv("STRATA_LIVE"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();
+    const bool live_own_vector = live_on && o.cvec_files.empty() && !multi_gpu;
+    if (live_own_vector) {
+        std::string le;
+        const size_t ln = (size_t) g.n_layers, le_n = (size_t) g.n_embd;
+        strata::live::WindowTrace& seen = strata::live::window_trace();
+        if (!strata::kernels::cvec_upload(std::vector<float>(ln * le_n, 0.0f), std::vector<float>(ln, 1.0f), 1, 0, (int) ln - 1, g.n_embd, g.hc, le) ||
+            cudaMalloc((void**) &seen.states, ln * (size_t) g.hc * le_n * sizeof(float)) != cudaSuccess ||
+            cudaMalloc((void**) &seen.experts, ln * (size_t) g.n_expert_used * sizeof(int32_t)) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: STRATA_LIVE=1: no room on the card for the states of a trace%s%s\n", le.empty() ? "" : ": ", le.c_str());
+            return 1;
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
@@ -16888,6 +16905,8 @@ int main(int argc, char** argv) {
         bool live_ok = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
+        bool live_flush = false;   // the flush is for a change of the weights (strata/live), not for non-finite logits
+        bool live_fresh = false;   // LIVE fresh: the next request reads its prompt from token 0, whatever is kept (nothing is dropped for it)
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
         // the verify windows after the batched part).  The retry reads that tail batched (--short-read 0 for one request):
         // a reporter's prompts failed there every time and passed with --short-read 0.
@@ -20013,6 +20032,76 @@ int main(int argc, char** argv) {
 #endif
                 p.first = (int32_t) std::max<int64_t>(0, live - std::max<int64_t>(k, 0));
                 p.first_now = -1;   // laid out again at the next loan
+            }
+        };
+        // STRATA_LIVE=1: the LIVE commands (strata/live/desk.hpp).  Made at the first one, when everything it looks at is loaded.
+        std::unique_ptr<strata::live::Desk> live_desk;
+        auto live_open = [&] {
+            strata::live::Model::Parts parts;
+            parts.dense = &wt;
+            parts.head = native_head.loaded() ? &native_head : nullptr;
+            parts.embed = strata::core::native_embed();
+            parts.cache = xcache.valid() ? &xcache : nullptr;
+            parts.slots = &host_res;
+            parts.n_layers = g.n_layers;
+            parts.n_expert = g.n_expert;
+            if (srcp != &arena_src) parts.expert_why = "the experts are read from the model's file, not from main memory (the start chose this, or there was too little of it)";
+            else if (!o.shared_expert_arena.empty()) parts.expert_why = "the experts are shared with another engine";
+            else if (strata::kernels::cpu::active_numa_split().on) parts.expert_why = "the experts are divided between two processors";
+            parts.expert = [&](int64_t layer, int64_t expert) { return const_cast<uint8_t*>(arena_src.blob_at(layer, expert)); };
+            strata::live::Engine e;
+            const std::vector<std::string> files = o.native_shards.empty() ? std::vector<std::string>{o.native_preset} : o.native_shards;
+            const strata::GgufModel meta(files);
+            if (const auto* a = meta.meta().get("general.architecture")) e.arch = a->s;
+            e.output = "output.weight";
+            e.layers = g.n_layers; e.embd = g.n_embd; e.streams = g.hc; e.vocab = n_vocab; e.experts_used = g.n_expert_used;
+            if (!live_own_vector) e.no_trace = e.no_direction = "the engine was started with a control vector of its own";
+            e.settle = [&] {
+                std::string why;
+                if (!ver.wait_commit(why)) throw strata::live::Error{500, why};
+                adapt_quiesce();
+                if (cudaDeviceSynchronize() != cudaSuccess) throw strata::live::Error{500, "the card did not finish its work"};
+            };
+            e.forget = [&] { nan_flush = live_flush = true; };
+            e.fresh = [&] { live_fresh = true; };
+            e.direction = [&](int layer, const float* v) {
+                const std::vector<float> none((size_t) g.n_embd, 0.0f);
+                return cudaMemcpy(const_cast<float*>(strata::kernels::cvec().dir) + (size_t) layer * (size_t) g.n_embd, v != nullptr ? v : none.data(),
+                                  (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+            };
+            // the step from a state to the words is the engine's own: the last state is put where it reads one, and taken away again.
+            // A copy to the card may still be under way when cudaMemcpy returns, and token_stream would not wait for it.
+            e.words = [&](const float* state, float* out) {
+                const size_t bytes = (size_t) (g.hc * g.n_embd) * sizeof(float);
+                std::vector<float> was(bytes / sizeof(float));
+                bool ok = cudaMemcpy(was.data(), ss.block.R, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                          cudaMemcpy(ss.block.R, state, bytes, cudaMemcpyHostToDevice) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess && run_head(token_stream) &&
+                          cudaDeviceSynchronize() == cudaSuccess && cudaMemcpy(out, d_logits, (size_t) n_vocab * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+                return cudaMemcpy(ss.block.R, was.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess && ok;
+            };
+            e.seen = [&, words = e.words](std::vector<float>& states, std::vector<int32_t>& experts, std::vector<float>& mixed) {
+                const size_t W = (size_t) (g.hc * g.n_embd), L = (size_t) g.n_layers;
+                states.resize(L * W);
+                experts.resize(L * (size_t) g.n_expert_used);
+                mixed.resize((size_t) g.n_embd);
+                std::vector<float> logits_of_last((size_t) n_vocab);
+                return cudaMemcpy(states.data(), strata::live::window_trace().states, states.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       cudaMemcpy(experts.data(), strata::live::window_trace().experts, experts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                       words(states.data() + (L - 1) * W, logits_of_last.data()) &&   // leaves what the output matrix was multiplied with in `mixed`
+                       cudaMemcpy(mixed.data(), ss.block.mixed, mixed.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+            };
+            live_desk = std::make_unique<strata::live::Desk>(std::make_unique<strata::live::Model>(files, std::move(parts)), std::move(e));
+        };
+        auto live_command = [&](const std::string& cmd) -> std::string {
+            if (multi_gpu) return "LIVE 501 {\"error\":\"live weights need the model on one card\"}";
+            if (!native_pack) return "LIVE 501 {\"error\":\"live weights need a model that is used from its GGUF file\"}";
+            try {
+                if (!live_desk) live_open();
+                return live_desk->answer(cmd);
+            } catch (const std::exception& x) {
+                strata::live::Value v = strata::live::Value::object();
+                v.set("error", std::string(x.what()));
+                return "LIVE 500 " + strata::live::js::dump(v);
             }
         };
         auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
@@ -23764,6 +23853,15 @@ int main(int argc, char** argv) {
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
                 continue;
             }
+            if (line.rfind("LIVE ", 0) == 0) {   // docs/LIVE_WEIGHTS.md: between requests, not a request
+                std::string said;
+                if (!live_on) said = "LIVE 404 {\"error\":\"the engine was not started for live weights\"}";
+                else if (batch_on()) said = "LIVE 409 {\"error\":\"the model is still answering: try again when it is done, or stop the answer\"}";
+                else said = live_command(line.substr(5));
+                std::printf("%s\n", said.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
                 std::string verr;
                 if (batch_on()) verr = "VRAM: not while batch slots are decoding";
@@ -24555,7 +24653,10 @@ int main(int argc, char** argv) {
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             // ---- where this request starts reading: the live session, or a checkpoint, whose tokens AND pictures are
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
+            const bool read_fresh = live_fresh;
+            live_fresh = false;
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
+                if (read_fresh) return false;
                 const int64_t L = (int64_t) pre.size();
                 if (L < 1 || L > n - 1) return false;
                 for (int64_t i = 0; i < L; ++i)
@@ -24683,6 +24784,7 @@ int main(int argc, char** argv) {
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
             // conversation and every idle batch slot go, and this prompt is read from token 0 (resume == 0 below)
             if (nan_flush) {
+                struct LiveFlushDone { bool& on; ~LiveFlushDone() { on = false; } } live_flush_done{live_flush};
                 nan_flush = false;
                 if (nf_prompt_windows) {
                     nf_prompt_windows = false;
@@ -24714,9 +24816,10 @@ int main(int argc, char** argv) {
                         ++n_slots;
                     }
                 }
-                std::fprintf(stderr, "strata serve: after non-finite logits (#879): dropped the live session, %zu "
+                std::fprintf(stderr, "strata serve: after %s: dropped the live session, %zu "
                                      "checkpoint%s, %zu parked conversation%s and %zu idle slot%s (%zu running slot%s "
-                                     "not kept after their reply); reading this prompt from token 0\n", n_checks,
+                                     "not kept after their reply); reading this prompt from token 0\n",
+                             live_flush ? "a change of the weights" : "non-finite logits (#879)", n_checks,
                              n_checks == 1 ? "" : "s", n_parked, n_parked == 1 ? "" : "s", n_slots,
                              n_slots == 1 ? "" : "s", n_running, n_running == 1 ? "" : "s");
             }
@@ -24825,9 +24928,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef STRATA_WITH_LOOP
-            const auto parked = conversations.best(ids, req_imgs, want_cvec, want_loop_key);
+            const auto parked = conversations.best(read_fresh ? decltype(ids){} : ids, req_imgs, want_cvec, want_loop_key);
 #else
-            const auto parked = conversations.best(ids, req_imgs, want_cvec);
+            const auto parked = conversations.best(read_fresh ? decltype(ids){} : ids, req_imgs, want_cvec);
 #endif
             // STRATA_SLOT_READ (opt-in: =1, with STRATA_PIPED_MTP; asked for by the server with slot_read=1, which then
             // takes DONE and BADM without a token): the next turn of the conversation an idle slot holds is read IN
@@ -25117,9 +25220,9 @@ int main(int argc, char** argv) {
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
             if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
 #ifdef STRATA_WITH_LOOP
-                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
+                const auto sp = spill.best(read_fresh ? decltype(ids){} : ids, req_imgs, want_cvec, want_loop_key);
 #else
-                const auto sp = spill.best(ids, req_imgs, want_cvec);
+                const auto sp = spill.best(read_fresh ? decltype(ids){} : ids, req_imgs, want_cvec);
 #endif
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {

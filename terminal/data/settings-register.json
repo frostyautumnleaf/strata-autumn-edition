@@ -44349,6 +44349,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LIVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 7121,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/LIVE_WEIGHTS.md:15"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "",
+   "note": "Live weights (docs/LIVE_WEIGHTS.md): the LIVE commands may read and change the loaded model, and each window leaves its first row's states behind for a trace. The server sets it when it was started with LIVE_WEIGHTS_KEY.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LM_HIP",
    "backends": [
     "hip"

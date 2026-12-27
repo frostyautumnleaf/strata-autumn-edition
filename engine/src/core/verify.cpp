@@ -23,6 +23,7 @@
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/live/seen.hpp"
 #if defined(STRATA_VERIFY_HGL)
 #include "strata/core/host_graph_launch.hpp"
 #endif
@@ -4646,6 +4647,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         } else if (cvec().covers(l)) {
             cvec_apply(Rt(tb), l, n, HC * N, bo_ + tb * N, N, inj2_ + tb * HC, HC, true, cs);
+        }
+        // STRATA_LIVE=1: the first row's state after this layer and its experts are kept for a trace (live/seen.hpp).  The vector
+        // that covers every layer then is what makes the state whole here: no write is left to the next layer's read.
+        if (tb == 0 && !batch_rec_ && strata::live::window_trace().states != nullptr && cvec().covers(l)) {
+            cudaMemcpyAsync(strata::live::window_trace().states + (size_t) l * HC * N, Rt(0), (size_t) HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+            cudaMemcpyAsync(strata::live::window_trace().experts + (size_t) l * K, ids_, (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
         }
         return true;
     };

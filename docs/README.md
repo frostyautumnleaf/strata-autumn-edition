@@ -16,6 +16,7 @@
 | Send a video to a model that reads pictures | [Videos in chat](VIDEO.md) |
 | Feed a live screen or camera to an agent, step after step | [Anchors and video_frames](AGENT_ANCHORS.md) |
 | Send only what changed of a screen the model has already seen | [--changed-parts](CHANGED_PARTS.md) |
+| Look into the loaded model and change its weights while it runs | [Live weights](LIVE_WEIGHTS.md) |
 
 ## Hardware
 

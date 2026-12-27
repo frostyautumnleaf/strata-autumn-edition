@@ -359,6 +359,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
+from serve import live as live_weights  # noqa: E402
 from serve import video  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
@@ -1546,6 +1547,27 @@ class StrataEngine:
                 return out
             if time.time() > deadline:
                 raise EngineDied("the engine did not answer the VRAM command")
+
+    def live(self, what: str, asked: str, timeout: float = 600.0) -> tuple[int, dict]:
+        """One LIVE command (serve/live.py) between requests, the caller holding the service's FIFO: the engine's status and
+        answer.  `asked` is JSON on one line."""
+        with self._exclusive_control():
+            if not self.alive():
+                raise EngineDied("the engine is not running")
+            self._send(f"LIVE {what} {asked}")
+            deadline = time.time() + timeout
+            while True:
+                try:
+                    line = self.lines.get(timeout=max(0.1, deadline - time.time()))
+                except queue.Empty:
+                    raise EngineDied("the engine did not answer the LIVE command") from None
+                if line is None:
+                    raise self._engine_died()
+                if line.startswith("LIVE "):
+                    _, status, out = line.split(" ", 2)
+                    return int(status), json.loads(out)
+                if line.startswith("ERR"):                   # an engine from before there was LIVE
+                    return 501, {"error": f"the engine does not know this command ({line[3:].strip()}): it is older than the server"}
 
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
         """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, Strata's penalty window start. The all-cards split engine
@@ -4839,6 +4861,7 @@ class Service:
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
+        self.live_weights = None                           # serve/live.py, with LIVE_WEIGHTS_KEY in the environment
         self.fifo = threading.Lock()
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -8411,8 +8434,25 @@ def make_handler(svc: Service):
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
 
+        def _live(self, method, path):
+            """serve/live.py: only with LIVE_WEIGHTS_KEY in the environment; without it there is no such page."""
+            if svc.live_weights is None:
+                self._json(404, {"error": {"message": "not found"}})
+                return
+            status, kind, body = svc.live_weights.answer(method, path, self.headers, self._body() if method == "POST" else b"")
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if live_weights.about_live(path):
+                if self._authorized():
+                    self._live("GET", path)
+                return
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
@@ -8848,6 +8888,9 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+                return
+            if live_weights.about_live(path):
+                self._live("POST", path)
                 return
             if path == "/settings":
                 self._settings()
@@ -10643,6 +10686,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     if a.config and a.engine == "strata" and not hy4_kind.is_hy4(cfg) and not inkling_kind.is_inkling(cfg) and not ling32_kind.is_ling32(cfg) and not gemma_kind.is_gemma(cfg):     # (custom shape engines have no Flash-Next tuning knobs)
         cfg = apply_saved_tuning(cfg)
+    live_key = os.environ.pop("LIVE_WEIGHTS_KEY", None)      # serve/live.py: the engine is told to allow it, never the key
+    if live_key:
+        os.environ["STRATA_LIVE"] = "1"
     attestation_key = os.environ.pop("STRATA_OWNER_ATTEST_KEY", None)
     launch_attestation = None
     if a.owner_fd is not None:
@@ -10888,6 +10934,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
     svc.launch_attestation = launch_attestation
+    if live_key:
+        svc.live_weights = live_weights.Live(svc, live_key, {"strata_checkpoint": False})
     if cfg.get("arch") == "hy4-flash" and "--vision-shard" in cfg.get("args", []) and a.engine == "strata":
         svc.vision = Hy4FlashPictures(tmp_dir=Path(cfg["log"]).parent / "hy4-flash-pictures" if cfg.get("log") else None)
     svc.offline = a.offline

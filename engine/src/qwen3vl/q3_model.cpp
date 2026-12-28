@@ -7,7 +7,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <stdexcept>
 
@@ -117,24 +119,269 @@ Model::~Model() {
     for (int fd : fds) close(fd);
 }
 
+namespace {
+
+// ---- GGUF ----
+constexpr uint32_t GGML_F32 = 0, GGML_Q8_0 = 8;
+constexpr int BLOCK = 32, BLOCK_BYTES = 34;       // Q8_0: a half scale, then 32 int8
+
+struct GgufTensor {
+    int fd = -1;
+    uint64_t off = 0;
+    uint32_t type = 0;
+    std::vector<uint64_t> ne;                     // ne[0] is the fastest
+};
+
+float half_to_float(uint16_t h) {
+    const int e = (h >> 10) & 31, f = h & 1023;
+    const float v = e == 0 ? std::ldexp((float) f, -24) : (e == 31 ? (f ? NAN : INFINITY) : std::ldexp((float) (f | 1024), e - 25));
+    return (h & 0x8000) ? -v : v;
+}
+
+struct Gguf {
+    std::map<std::string, double> num;            // the numbers and strings of the header; arrays are skipped
+    std::map<std::string, std::string> str;
+    std::map<std::string, GgufTensor> t;
+
+    // Reads one file's header.  Every length is checked against the file, so that a damaged one ends in an error.
+    void add(const std::string& path, int fd) {
+        std::ifstream in(path, std::ios::binary);
+        in.seekg(0, std::ios::end);
+        const uint64_t size = (uint64_t) in.tellg();
+        in.seekg(0);
+        auto bad = [&](const char* why) { fail(path + ": " + why); };
+        auto raw = [&](void* p, size_t n) { if (!in.read((char*) p, (std::streamsize) n)) bad("the GGUF header ends early"); };
+        auto u32 = [&] { uint32_t v; raw(&v, 4); return v; };
+        auto u64 = [&] { uint64_t v; raw(&v, 8); return v; };
+        auto text = [&] {
+            const uint64_t n = u64();
+            if (n > size) bad("bad GGUF text length");
+            std::string s((size_t) n, 0);
+            raw(s.data(), s.size());
+            return s;
+        };
+        auto skip = [&](uint64_t n) {
+            if (n > size) bad("bad GGUF array length");
+            in.seekg((std::streamoff) n, std::ios::cur);
+        };
+        static const int width[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+        char magic[4];
+        raw(magic, 4);
+        if (std::memcmp(magic, "GGUF", 4) != 0) bad("not a GGUF file");
+        if (const uint32_t v = u32(); v != 2 && v != 3) bad("unknown GGUF version");
+        const uint64_t tensors = u64(), pairs = u64();
+        uint64_t align = 32;
+        for (uint64_t i = 0; i < pairs; ++i) {
+            const std::string key = text();
+            uint32_t type = u32();
+            if (type == 8) {
+                str[key] = text();
+            } else if (type == 9) {
+                type = u32();
+                const uint64_t n = u64();
+                if (type == 8) for (uint64_t k = 0; k < n; ++k) skip(u64());
+                else if (type < 13 && width[type] && n <= size) skip(n * (uint64_t) width[type]);
+                else bad("unknown GGUF array");
+            } else {
+                if (type > 12) bad("unknown GGUF value");
+                unsigned char b[8] = {};
+                raw(b, (size_t) width[type]);
+                double v = 0;
+                if (type == 6) { float x; std::memcpy(&x, b, 4); v = x; }
+                else if (type == 12) std::memcpy(&v, b, 8);
+                else { uint64_t x; std::memcpy(&x, b, 8); v = (double) x; }     // the counts read here are not negative
+                num[key] = v;
+                if (key == "general.alignment") align = (uint64_t) v;
+            }
+        }
+        if (align == 0 || align > (1u << 20)) bad("bad GGUF alignment");
+        std::vector<std::string> names;
+        for (uint64_t i = 0; i < tensors; ++i) {
+            const std::string name = text();
+            GgufTensor x;
+            x.fd = fd;
+            const uint32_t dims = u32();
+            if (dims > 4) bad("bad GGUF tensor shape");
+            for (uint32_t d = 0; d < dims; ++d) x.ne.push_back(u64());
+            x.type = u32();
+            x.off = u64();
+            if (!t.emplace(name, x).second) fail("tensor " + name + " is in the files twice");
+            names.push_back(name);
+        }
+        const uint64_t data = ((uint64_t) in.tellg() + align - 1) / align * align;
+        for (const std::string& n : names) t[n].off += data;
+    }
+
+    const GgufTensor& need(const std::string& n) const {
+        auto it = t.find(n);
+        if (it == t.end()) fail("missing tensor " + n);
+        return it->second;
+    }
+    double number(const std::string& k) const {
+        auto it = num.find(k);
+        if (it == num.end()) fail("the GGUF does not say " + k);
+        return it->second;
+    }
+    std::vector<float> vec(const std::string& n, int len) const {
+        const GgufTensor& x = need(n);
+        if (x.type != GGML_F32 || x.ne.size() != 1 || x.ne[0] != (uint64_t) len) fail(n + ": " + std::to_string(len) + " 32-bit floats expected");
+        std::vector<float> v((size_t) len);
+        read_at(x.fd, v.data(), v.size() * 4, x.off);
+        return v;
+    }
+    Mat mat(const std::string& n, int rows, int cols) const {
+        const GgufTensor& x = need(n);
+        if (x.type != GGML_Q8_0) fail(n + ": only Q8_0 GGUF files are read (this tensor has type " + std::to_string(x.type) + ")");
+        if (x.ne.size() != 2 || x.ne[0] != (uint64_t) cols || x.ne[1] != (uint64_t) rows) fail(n + ": the shape does not fit the model");
+        Mat m;
+        m.q8 = true;
+        m.rows = rows;
+        m.cols = cols;
+        m.q = Slab{x.fd, x.off, (uint64_t) rows * (uint64_t) (cols / BLOCK * BLOCK_BYTES)};
+        return m;
+    }
+};
+
+int open_file(const std::string& p, Model& m) {
+    const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) fail("cannot open " + p + ": " + std::strerror(errno));
+    m.fds.push_back(fd);
+    return fd;
+}
+
+void open_gguf(const std::string& first, Model& m) {
+    Gguf g;
+    g.add(first, open_file(first, m));
+    if (g.num.count("split.count") && g.num["split.count"] > 1) {
+        const int n = (int) g.num["split.count"];
+        char tail[32];
+        std::snprintf(tail, sizeof tail, "-00001-of-%05d.gguf", n);
+        if (first.size() < std::strlen(tail) || first.compare(first.size() - std::strlen(tail), std::string::npos, tail) != 0) fail(first + ": give the first file of the split (its name ends in " + tail + ")");
+        const std::string stem = first.substr(0, first.size() - std::strlen(tail));
+        for (int i = 2; i <= n; ++i) {
+            std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", i, n);
+            g.add(stem + tail, open_file(stem + tail, m));
+        }
+    }
+    const std::string arch = g.str["general.architecture"];
+    if (arch != "qwen3vl") fail("the GGUF is a " + arch + " model, qwen3vl expected");
+    const int n = (int) g.number(arch + ".block_count");
+    m.hidden = (int) g.number(arch + ".embedding_length");
+    m.ff = (int) g.number(arch + ".feed_forward_length");
+    m.heads = (int) g.number(arch + ".attention.head_count");
+    m.kv_heads = (int) g.number(arch + ".attention.head_count_kv");
+    m.eps = (float) g.number(arch + ".attention.layer_norm_rms_epsilon");
+    m.theta = g.number(arch + ".rope.freq_base");
+    const GgufTensor& e = g.need("token_embd.weight");
+    if (e.ne.size() != 2) fail("bad embedding table");
+    m.vocab = (int) e.ne[1];
+    if (n < 1 || n > 1024) fail("bad layer count");
+    if (m.heads < 1 || m.kv_heads < 1 || m.heads != m.kv_heads * 8) fail("only models with eight query heads for each key/value head are supported (Qwen3-VL 32B)");
+    if (m.hidden < 1024 || m.hidden % 1024 != 0 || m.hidden > 8192 || m.ff < ROT || m.ff % ROT != 0 || m.vocab < TILE || m.vocab % TILE != 0) fail("unsupported model width");
+    m.embed = g.mat("token_embd.weight", m.vocab, m.hidden);
+    m.layers.resize((size_t) n);
+    for (int l = 0; l < n; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        Layer& L = m.layers[(size_t) l];
+        L.in_norm = g.vec(p + "attn_norm.weight", m.hidden);
+        L.post_norm = g.vec(p + "ffn_norm.weight", m.hidden);
+        L.q_norm = g.vec(p + "attn_q_norm.weight", HEAD_DIM);
+        L.k_norm = g.vec(p + "attn_k_norm.weight", HEAD_DIM);
+        L.q = g.mat(p + "attn_q.weight", m.heads * HEAD_DIM, m.hidden);
+        L.k = g.mat(p + "attn_k.weight", m.kv_heads * HEAD_DIM, m.hidden);
+        L.v = g.mat(p + "attn_v.weight", m.kv_heads * HEAD_DIM, m.hidden);
+        L.o = g.mat(p + "attn_output.weight", m.hidden, m.heads * HEAD_DIM);
+        L.gate = g.mat(p + "ffn_gate.weight", m.ff, m.hidden);
+        L.up = g.mat(p + "ffn_up.weight", m.ff, m.hidden);
+        L.down = g.mat(p + "ffn_down.weight", m.hidden, m.ff);
+    }
+    m.norm = g.vec("output_norm.weight", m.hidden);
+    m.head = g.mat("output.weight", m.vocab, m.hidden);
+    m.rot = true;
+}
+
+// x . H for one ConvRot group: four levels of h4, whose row i is all ones but a minus one at 3 - i
+inline void rotate(float* x) {
+    float y[ROT];
+    float *a = x, *b = y;
+    for (int level = 0; level < 4; ++level) {     // each level also moves its digit to the end, so after four every value is back in its place
+        for (int i = 0; i < ROT / 4; ++i) {
+            const float p = a[i], q = a[i + 64], r = a[i + 128], s = a[i + 192], sum = p + q + r + s;
+            b[4 * i] = sum - 2 * s;
+            b[4 * i + 1] = sum - 2 * r;
+            b[4 * i + 2] = sum - 2 * q;
+            b[4 * i + 3] = sum - 2 * p;
+        }
+        std::swap(a, b);
+    }
+    for (int i = 0; i < ROT; ++i) x[i] *= 1.0f / 16;
+}
+
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target_clones("avx2", "default")))
+#endif
+void rotate_row(const unsigned char* src, int cols, float* f, int8_t* out, float* scale) {
+    for (int b = 0; b < cols / BLOCK; ++b) {
+        uint16_t h;
+        std::memcpy(&h, src + b * BLOCK_BYTES, 2);
+        const float s = half_to_float(h);
+        const int8_t* q = reinterpret_cast<const int8_t*>(src + b * BLOCK_BYTES + 2);
+        for (int i = 0; i < BLOCK; ++i) f[b * BLOCK + i] = (float) q[i] * s;
+    }
+    for (int g = 0; g < cols; g += ROT) rotate(f + g);
+    float top = 0;
+    for (int i = 0; i < cols; ++i) top = std::max(top, std::fabs(f[i]));
+    *scale = top / 127;
+    const float inv = top > 0 ? 127 / top : 0;
+    for (int i = 0; i < cols; ++i) {
+        const float v = f[i] * inv;
+        out[i] = (int8_t) (int) (v + (v < 0 ? -0.5f : 0.5f));
+    }
+}
+
+}  // namespace
+
 void Model::embed_row(int id, float* out) const {
     if (id < 0 || id >= vocab) fail("token id " + std::to_string(id) + " is outside the vocabulary");
+    if (embed.q8) {
+        std::vector<unsigned char> raw((size_t) (hidden / BLOCK * BLOCK_BYTES));
+        read_at(embed.q.fd, raw.data(), raw.size(), embed.q.off + (uint64_t) id * raw.size());
+        for (int i = 0; i < hidden; ++i) {
+            const unsigned char* b = raw.data() + i / BLOCK * BLOCK_BYTES;
+            out[i] = (float) (int8_t) b[2 + i % BLOCK] * half_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        }
+        return;
+    }
     std::vector<int8_t> row((size_t) hidden);
     read_at(embed.q.fd, row.data(), row.size(), embed.q.off + (uint64_t) id * (uint64_t) hidden);
     const float s = embed.scale[(size_t) id];
     for (int i = 0; i < hidden; ++i) out[i] = (float) row[(size_t) i] * s;
 }
 
+void read_rotated(const Mat& a, int r0, int rows, int c0, int cols, int8_t* out, float* scale, std::vector<unsigned char>& raw) {
+    if (!a.q8 || c0 % ROT != 0 || cols % ROT != 0) fail("bad slice of a Q8_0 matrix");
+    const uint64_t line = (uint64_t) (a.cols / BLOCK * BLOCK_BYTES), at = (uint64_t) (c0 / BLOCK * BLOCK_BYTES), part = (uint64_t) (cols / BLOCK * BLOCK_BYTES);
+    raw.resize((size_t) rows * part);
+    if (part == line) read_at(a.q.fd, raw.data(), raw.size(), a.q.off + (uint64_t) r0 * line);
+    else
+        for (int r = 0; r < rows; ++r) read_at(a.q.fd, raw.data() + (size_t) r * part, part, a.q.off + (uint64_t) (r0 + r) * line + at);
+    std::vector<float> f((size_t) cols);
+    for (int r = 0; r < rows; ++r) rotate_row(raw.data() + (size_t) r * part, cols, f.data(), out + (size_t) r * cols, scale + r);
+}
+
 void open_model(const std::vector<std::string>& paths, Model& m) {
     if (paths.empty()) fail("no model file");
+    if (paths[0].size() > 5 && paths[0].compare(paths[0].size() - 5, 5, ".gguf") == 0) {
+        if (paths.size() > 1) fail("give only the first file of a GGUF: the others of a split are found by name");
+        open_gguf(paths[0], m);
+        return;
+    }
     Files f;
     for (const std::string& p : paths) {
         image::StFile st;
         const std::string err = image::st_read_header(p, st);
         if (!err.empty()) fail(err);
-        const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) fail("cannot open " + p + ": " + std::strerror(errno));
-        m.fds.push_back(fd);
+        const int fd = open_file(p, m);
         for (auto& kv : st.tensors) {
             if (kv.first.rfind("visual.", 0) == 0) continue;
             if (!f.all.emplace(kv.first, Entry{fd, st.data_start, kv.second}).second) fail("tensor " + kv.first + " is in two of the files");

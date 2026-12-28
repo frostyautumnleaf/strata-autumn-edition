@@ -12,7 +12,8 @@
 //   ENCV <frame> <second frame, or -> <output path>   the same for one group of a video (see own/own_reader.h)
 //   QUIT
 // The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
-// row i at grid position (x = i % nx, y = i / nx).
+// row i at grid position (x = i % nx, y = i / nx).  For a tower with deepstack outputs (Qwen3-VL, CUDA and HIP only) n_embd is 1 + their number times the
+// text model's width: the projector's row first, then the row each of the text model's first layers gets.
 #include "gpu_arch.h"
 #include "own_reader.h"
 #ifdef STRATA_VIT_GPU

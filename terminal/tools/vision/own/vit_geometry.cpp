@@ -74,6 +74,7 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
         if (gg.tensor("v.deepstack." + std::to_string(il) + ".fc1.weight") && std::find(g.deepstack.begin(), g.deepstack.end(), il) == g.deepstack.end())
             g.deepstack.push_back(il);
     }
+    std::sort(g.deepstack.begin(), g.deepstack.end());
 
     const int64_t W = g.width, F = g.ffn;
     if (!shape_is(gg, "v.patch_embd.weight", {g.patch, g.patch, 3, W}, err) || !shape_is(gg, "v.patch_embd.bias", {W}, err)) return false;
@@ -104,10 +105,18 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if (!shape_is(gg, "mm.0.bias", {g.merger_hidden}, err) || !shape_is(gg, "mm.2.weight", {g.merger_hidden, g.out_dim}, err) ||
         !shape_is(gg, "mm.2.bias", {g.out_dim}, err))
         return false;
+    for (int il : g.deepstack) {
+        const std::string p = "v.deepstack." + std::to_string(il) + ".";
+        const int64_t K = g.merger_in, H = g.merger_hidden, O = g.out_dim;
+        if (il >= g.layers) { err = "the vision projector names a deepstack layer it does not have"; return false; }
+        if (!shape_is(gg, p + "norm.weight", {K}, err) || !shape_is(gg, p + "norm.bias", {K}, err) || !shape_is(gg, p + "fc1.weight", {K, H}, err) ||
+            !shape_is(gg, p + "fc1.bias", {H}, err) || !shape_is(gg, p + "fc2.weight", {H, O}, err) || !shape_is(gg, p + "fc2.bias", {O}, err))
+            return false;
+    }
     return true;
 }
 
-bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
+bool vit_geometry_supported(const VitGeometry& g, std::string& why, bool deepstack) {
     if (g.projector != "qwen3vl_merger") { why = "projector type " + g.projector + " is not one of this tower's families"; return false; }
     if (g.norm != NormKind::LayerNorm) { why = "RMS norm"; return false; }
     if (g.act != ActKind::GeluTanh) { why = "an activation other than the tanh GELU"; return false; }
@@ -115,7 +124,7 @@ bool vit_geometry_supported(const VitGeometry& g, std::string& why) {
     if (!g.fused_qkv) { why = "separate q/k/v projections"; return false; }
     if (g.window_pattern != 0) { why = "window attention"; return false; }
     if (g.pre_ln) { why = "a norm before the first layer"; return false; }
-    if (!g.deepstack.empty()) { why = "deepstack outputs"; return false; }
+    if (!deepstack && !g.deepstack.empty()) { why = "deepstack outputs (Qwen3-VL), which only the CUDA and HIP readers make"; return false; }
     if (g.head_dim % 4 != 0) { why = "a head size that is not a multiple of 4 (the 2D rotary splits it in 4)"; return false; }
     if (g.merge != 2) { why = "a merge size other than 2"; return false; }
     return true;

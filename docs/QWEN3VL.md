@@ -1,8 +1,10 @@
-# strata-qwen3vl: Qwen3-VL 32B from ComfyUI's int8 files, on all cards at once
+# strata-qwen3vl: Qwen3-VL 32B from ComfyUI's int8 files or a Q8_0 GGUF, on all cards at once
 
 `strata-qwen3vl` (`engine/src/qwen3vl`) writes text with **Qwen3-VL 32B** straight from ComfyUI's int8 safetensors files, plain or **ConvRot**. It was made for the text encoder of
 MiniMax H3: ComfyUI keeps that model in two files, the encoder (layers 0-49, the embeddings and the vision tower) and a "generation tail" (layers 50-63, the final norm and the head).
 The engine reads both where they are. Nothing is converted, and there is no second copy on disk.
+
+It also reads a **Q8_0 GGUF** of the model (architecture `qwen3vl`, one file or split). Give the first file: `--model model-00001-of-00002.gguf`.
 
 Every layer is split over 1 to 8 NVIDIA cards, and all cards work on the same layer at the same time. The cards need no peer access. Linux only.
 
@@ -13,7 +15,22 @@ build-qwen3vl/strata-qwen3vl --model encoder.safetensors --model tail.safetensor
 
 `QWEN3VL_CUDA_ARCH` is `native` by default (the cards of this PC); a list such as `86;89;120` builds for others. `--info` prints the split without loading anything, `--help` lists the options.
 
-SwarmUI Autumn Edition runs it for the prompt enhancement of the MiniMax H3 Guide. `terminal/serve` does not know this engine yet.
+SwarmUI Autumn Edition runs it for the prompt enhancement of the MiniMax H3 Guide, and through the chat server below as the language model of OpenH3-IR.
+
+## Chat server
+
+`terminal/serve/qwen3vl_server.py` puts an OpenAI-style API in front of the engine, for a GGUF model (it takes the tokenizer from there). It is separate from `terminal/serve/server.py`:
+
+```
+.venv/bin/python terminal/serve/qwen3vl_server.py --model model-00001-of-00002.gguf --engine build-qwen3vl/strata-qwen3vl --port 8080 \
+    --mmproj mmproj-model.gguf --vision build-vision/bin/strata-vision
+```
+
+* `POST /v1/chat/completions` (no streaming, no tools, no reasoning), `GET /v1/models`, `GET /health`, and `POST /unload`, which frees all video memory. One request at a time, from this machine only.
+* The engine loads with the first request, on every NVIDIA card (or those in `CUDA_VISIBLE_DEVICES`), split by the free video memory of each. The room for prompt and answer is what the
+  video memory allows, `--context` (40960) at most: 11768 tokens on three empty 12 GB cards.
+* Pictures (base64 `data:` URLs) are read by `strata-vision` with the model's mmproj file. It stays loaded beside the engine, which leaves less room (4344 tokens on the same cards), so a text
+  that does not fit makes it end and the engine load again. `strata-vision` makes Qwen3-VL's deepstack rows on NVIDIA and AMD cards only (AMD: neither built nor run yet).
 
 ## Requests
 
@@ -30,6 +47,8 @@ Pictures: the engine has no vision tower. The caller sends the tower's output fo
   processor takes no part. While writing, parts travel as 32-bit floats. While reading the prompt they travel as 16-bit floats in units of 16, and every card adds the same rounded numbers.
 * **Weights** stay int8. ConvRot files hold each row turned by a 256-wide Hadamard matrix; the engine turns the activation the same way instead of turning the weights back. Activations are
   32-bit floats while writing, and 16-bit with a scale for each token in the prompt's matrix products (cuBLAS).
+* **GGUF.** Q8_0 has a scale for every 32 weights, which would take 6% more video memory and other kernels. Instead each row is turned like ConvRot and rounded again to int8 with one scale for
+  each card's part of it, while loading (0.5% rounding error, like the first rounding). After that nothing differs from a ConvRot file.
 * **Guessing ahead** (`--draft N`, default 3, 0 = off). The engine looks for the last place where the end of the text appeared before, prompt included, and reads what followed there together
   with the next token. Wrong guesses are dropped. The text is the same with and without guesses: each row of a window gives the same bits as if it were read alone.
 * **Prompt chunks** (`--chunk N`). By default up to 2048 tokens together, less if the video memory is short.
@@ -69,6 +88,6 @@ The first 24 tokens written without sampling are the same in both programs.
 ## Checks
 
 `engine/tests/qwen3vl/check_small.py` makes a small random model in the same two-file format and compares the engine with PyTorch, or with ComfyUI's own model class (`--comfy PATH`):
-one card and three shares, plain int8 and ConvRot, pictures with deepstack, three window sizes, three chunk sizes, and the same text with and without guesses.
+one card and three shares, plain int8, ConvRot and a split Q8_0 GGUF, pictures with deepstack, three window sizes, three chunk sizes, and the same text with and without guesses.
 
 Not done or not measured: Windows, AMD cards, more than three cards, other sizes than 32B with the real weights, batches of several texts.

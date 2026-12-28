@@ -1,4 +1,4 @@
-"""Checks strata-qwen3vl against a plain PyTorch Qwen3-VL on a small random model in the same file format (int8, ConvRot, two files).
+"""Checks strata-qwen3vl against a plain PyTorch Qwen3-VL on a small random model in the same file formats (int8, ConvRot, two files; Q8_0 in a split GGUF).
 
     python -I check_small.py --engine build-qwen3vl/strata-qwen3vl [--cards 0,0,0] [--comfy PATH_TO_COMFYUI]
 
@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,51 @@ def make_model(folder, rot, seed=1):
     for f, path in zip(files, paths):
         save_file(f, path)
     return paths, plain
+
+
+def make_gguf(folder, w):
+    """Writes the weights as a split Q8_0 GGUF and returns its first file and the weights one card makes of it: turned, and rounded to int8 with a scale a row."""
+    had = hadamard().float()
+    names = {"input_layernorm": "attn_norm", "post_attention_layernorm": "ffn_norm", "self_attn.q_norm": "attn_q_norm", "self_attn.k_norm": "attn_k_norm", "self_attn.q_proj": "attn_q",
+             "self_attn.k_proj": "attn_k", "self_attn.v_proj": "attn_v", "self_attn.o_proj": "attn_output", "mlp.gate_proj": "ffn_gate", "mlp.up_proj": "ffn_up", "mlp.down_proj": "ffn_down"}
+    top = {"model.embed_tokens": "token_embd", "model.norm": "output_norm", "model.lm_head": "output"}
+    text = lambda s: struct.pack("<Q", len(s)) + s.encode()
+    u32 = lambda k, v: text(k) + struct.pack("<II", 4, v)
+    f32 = lambda k, v: text(k) + struct.pack("<If", 6, v)
+    parts, plain = [[], []], {}
+    for name, t in w.items():
+        stem, t = name.removesuffix(".weight"), t.float().cpu()
+        layer = int(stem.split(".")[2]) if stem.startswith("model.layers.") else None
+        out = top[stem] if layer is None else f"blk.{layer}." + names[stem.split(".", 3)[3]]
+        if t.dim() == 2:
+            b = t.reshape(-1, 32)
+            d = b.abs().amax(1, keepdim=True) / 127
+            q, h = (b / d.clamp_min(1e-30)).round().to(torch.int8), d.half()
+            plain[name] = (q.float() * h.float()).reshape(t.shape)
+            if out != "token_embd":
+                turned = (plain[name].reshape(t.shape[0], -1, 256) @ had).reshape(t.shape)
+                scale = turned.abs().amax(1, keepdim=True) / 127
+                plain[name] = (((turned / scale).round() * scale).reshape(t.shape[0], -1, 256) @ had).reshape(t.shape)
+            kind, data = 8, torch.cat((h.view(torch.uint8), q.view(torch.uint8)), 1).numpy().tobytes()
+        else:
+            plain[name], kind, data = t, 0, t.numpy().tobytes()
+        parts[stem in ("model.norm", "model.lm_head") or (layer or 0) >= CUT].append((out + ".weight", list(t.shape)[::-1], kind, data))
+    files = []
+    for i, tensors in enumerate(parts):
+        a = "qwen3vl."
+        pairs = [u32("split.count", 2), u32("split.no", i)]
+        if i == 0:
+            pairs += [text("general.architecture") + struct.pack("<I", 8) + text("qwen3vl"), u32(a + "block_count", LAYERS), u32(a + "embedding_length", HIDDEN), u32(a + "feed_forward_length", FF),
+                      u32(a + "attention.head_count", KV * 8), u32(a + "attention.head_count_kv", KV), f32(a + "attention.layer_norm_rms_epsilon", EPS), f32(a + "rope.freq_base", THETA),
+                      text("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, 2) + text("a") + text("bc"), text("x.numbers") + struct.pack("<IIQ3i", 9, 5, 3, 1, 2, 3)]
+        head, data = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(pairs)) + b"".join(pairs), b""
+        for name, ne, kind, raw in tensors:
+            head += text(name) + struct.pack("<I", len(ne)) + struct.pack(f"<{len(ne)}Q", *ne) + struct.pack("<IQ", kind, len(data))
+            data += raw + b"\0" * (-len(raw) % 32)
+        files.append(os.path.join(folder, f"small-{i + 1:05d}-of-00002.gguf"))
+        with open(files[-1], "wb") as f:
+            f.write(head + b"\0" * (-len(head) % 32) + data)
+    return files[:1], plain
 
 
 def rms(x, w):
@@ -173,8 +219,10 @@ def main():
         print(("ok    " if ok else "FAIL  ") + name + ("  " + detail if detail else ""))
 
     with tempfile.TemporaryDirectory() as tmp:
-        for rot in (True, False):
-            paths, w = make_model(tmp, rot)
+        for rot in (True, False, "gguf"):
+            paths, w = make_model(tmp, bool(rot))
+            if rot == "gguf":
+                paths, w = make_gguf(tmp, w)
             w = {k: v.to(dev) for k, v in w.items()}
             ref = comfy_reference(a.comfy, w, dev) if a.comfy else reference
             g = torch.Generator().manual_seed(7)
@@ -195,6 +243,8 @@ def main():
             text_want = ref(w, w["model.embed_tokens.weight"][ids.long().to(dev)].clone(), torch.arange(n + force).repeat(3, 1).to(dev), rows[:0].long().to(dev), feat[:0].to(dev)).float().cpu()[n - 1:]
             got = {}
             for cards in dict.fromkeys(("0", a.cards)):
+                # several cards round their parts of a GGUF's row each with its own scale: as exact as one card's rounding, but another one
+                limit, agree = (0.05, 0.9) if rot == "gguf" and cards != "0" else (0.01, 0.97)
                 for window in (1, 3, 8):
                     for chunk in ((512, 64, 0) if window == 1 else (512,)):
                         out = os.path.join(tmp, "l.bin")
@@ -204,14 +254,14 @@ def main():
                         got[cards, window, chunk] = l
                         err = ((l - want).norm(dim=-1) / want.norm(dim=-1)).max().item()
                         same = (l.argmax(-1) == want.argmax(-1)).float().mean().item()
-                        check(f"rot={rot} cards={cards} window={window} chunk={chunk}", err < 0.01 and same > 0.97, f"largest relative error {err:.2e}, same best token {same:.1%}")
+                        check(f"rot={rot} cards={cards} window={window} chunk={chunk}", err < limit and same > agree, f"largest relative error {err:.2e}, same best token {same:.1%}")
                 check(f"rot={rot} cards={cards} windows of 1 and 8 give the same bits", torch.equal(got[cards, 1, 512], got[cards, 8, 512]))
                 check(f"rot={rot} cards={cards} windows of 1 and 3 give the same bits", torch.equal(got[cards, 1, 512], got[cards, 3, 512]))
             out = os.path.join(tmp, "l.bin")
             run(a.engine, paths, ["--cards", a.cards, "--dump-logits", out], request({"tokens": n, "max_new": 0, "force": force}, ids))
             l = torch.frombuffer(bytearray(open(out, "rb").read()), dtype=torch.float32).view(-1, VOCAB)
             err = ((l - text_want).norm(dim=-1) / text_want.norm(dim=-1)).max().item()
-            check(f"rot={rot} text only", err < 0.01, f"largest relative error {err:.2e}")
+            check(f"rot={rot} text only", err < limit, f"largest relative error {err:.2e}")
             loop = ids[:60].repeat(6)                  # a text that repeats, so that guesses are made
             head = {"tokens": len(loop), "max_new": 200, "sample": 1, "temperature": 0.05, "top_k": 64, "top_p": 0.95, "min_p": 0.05, "repetition_penalty": 1.02, "seed": 3, "stop": 1}
             texts = [run(a.engine, paths, ["--cards", a.cards, "--draft", d], request(head, loop)) for d in ("0", "7", "7")]

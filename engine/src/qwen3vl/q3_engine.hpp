@@ -19,7 +19,7 @@ struct Options {
     std::vector<int> cards;           // CUDA device numbers
     std::vector<double> shares;       // relative size of each card's share, empty: equal
     int chunk = 0;                    // prompt tokens read together; 0: up to 2048, as many as the video memory allows
-    int readers = 3;                  // threads that read the model files, for each card
+    int readers = 0;                  // threads that read the model files, for each card; 0: 3, or 8 for a GGUF, whose weights are turned while they are read
     size_t reserve_mib = 64;          // video memory left free on each card
     bool profile = false;             // time every step (slower)
 };
@@ -42,6 +42,8 @@ public:
     Engine(const Model& m, const Options& o);
     ~Engine();
 
+    // The most tokens, up to `want`, that fit in the free video memory beside the weights (at least 256; reserve() says if even that is too much).
+    int fit(int want);
     // Takes the video memory for the weights and for `ctx` tokens.  Throws when a card is too small.
     void reserve(int ctx);
     // Reads the weights onto the cards (once).

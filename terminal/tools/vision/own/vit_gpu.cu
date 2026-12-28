@@ -32,6 +32,7 @@
 #define cudaMalloc hipMalloc
 #define cudaFree hipFree
 #define cudaMemcpy hipMemcpy
+#define cudaMemcpy2D hipMemcpy2D
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemset hipMemset
@@ -79,6 +80,12 @@ struct DevW {            // a weight matrix [rows = out][cols = in] on the devic
     Kind kind = K_BF16;
     int rows = 0, cols = 0;
     bool is_q8 = false;  // #6470: stored as raw Q8_0 blocks (34 bytes per 32 weights), dequantized into d_q8_f16 before GEMM
+};
+
+struct DevStack {        // a deepstack layer's own merger: a norm over the 4 joined patches, then two matrices like the projector's
+    int layer = 0;
+    float *norm_w = nullptr, *norm_b = nullptr, *fc1_b = nullptr, *fc2_b = nullptr;
+    DevW fc1, fc2;
 };
 
 struct DevLayer {
@@ -622,6 +629,7 @@ struct VitGpuImpl {
     float *patch_w = nullptr, *patch_w0 = nullptr, *patch_w1 = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
     DevW mm0, mm2;
     std::vector<DevLayer> layers;
+    std::vector<DevStack> stacks;
     uint8_t* d_frame[2] = {nullptr, nullptr};   // decoded frames (encode_device), grown when a bigger one comes
     size_t d_frame_bytes[2] = {0, 0};
     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
@@ -1083,7 +1091,7 @@ std::string VitGpu::arch_name() {
 bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patches, std::string& err) {
     VitGpuImpl& m = *impl_;
     std::string why;
-    if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+    if (!vit_geometry_supported(g, why, true)) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
     m.device = device;
 #if !defined(STRATA_VIT_HIP)
@@ -1198,6 +1206,16 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
             !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
             !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            return false;
+    }
+    m.stacks.assign(g.deepstack.size(), DevStack{});
+    for (size_t i = 0; i < m.stacks.size(); ++i) {
+        DevStack& S = m.stacks[i];
+        S.layer = g.deepstack[i];
+        const std::string p = "v.deepstack." + std::to_string(S.layer) + ".";
+        if (!m.upload_f32(S.norm_w, gg, p + "norm.weight", err) || !m.upload_f32(S.norm_b, gg, p + "norm.bias", err) ||
+            !m.upload_matrix(S.fc1, gg, p + "fc1.weight", err) || !m.upload_f32(S.fc1_b, gg, p + "fc1.bias", err) ||
+            !m.upload_matrix(S.fc2, gg, p + "fc2.weight", err) || !m.upload_f32(S.fc2_b, gg, p + "fc2.bias", err))
             return false;
     }
     if (m.q8_scratch_elems > 0 && !m.alloc(m.d_q8_f16, m.q8_scratch_elems, err, true)) return false;
@@ -1343,6 +1361,18 @@ bool VitGpu::encode_any(const PreparedImage* imgp, const DeviceFrame* da, const 
     const float kq_scale = 1.0f / sqrtf((float) HD);
     const int R = m.kRows;
     uint16_t* const a16 = m.d_a;
+    const int M = N / 4, RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
+    rows.resize((size_t) M * g.row_dim());
+    // copies the merged rows in d_out to column `part` of the answer.  The device's own wait first (it sleeps: see the blocking-sync flag in load); the copy would
+    // wait for the same work, but a plain cudaMemcpy spins for it (a processor core at 100% for the ~150 ms the card takes)
+    auto copy_out = [&](int part) {
+        (void) cudaDeviceSynchronize();
+        const size_t w = (size_t) g.out_dim * 4;
+        if (cudaMemcpy2D(rows.data() + (size_t) part * g.out_dim, (size_t) g.row_dim() * 4, m.d_out, w, w, (size_t) M, cudaMemcpyDeviceToHost) == cudaSuccess) return true;
+        err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    };
+    size_t stack = 0;
     for (const DevLayer& L : m.layers) {
         for (int r0 = 0; r0 < N; r0 += R) {      // the fused projection in chunks of rows (norm, product); q and k get their rotary, all three go to F16
             const int rows = std::min(R, N - r0);
@@ -1427,10 +1457,22 @@ bool VitGpu::encode_any(const PreparedImage* imgp, const DeviceFrame* da, const 
             k_add_bias_res<<<rows, 256>>>(m.d_x + (size_t) r0 * D, m.d_y, L.down_b, D);
         }
         stage(5);
+        if (stack < m.stacks.size() && m.stacks[stack].layer == (int) (&L - m.layers.data())) {      // d_out shares the attention context, which is free between two layers
+            const DevStack& S = m.stacks[stack++];
+            for (int r0 = 0; r0 < M; r0 += RM) {
+                const int rows = std::min(RM, M - r0);
+                k_layernorm<<<rows, 256>>>(m.d_x + (size_t) r0 * 4 * D, S.norm_w, S.norm_b, g.eps, 4 * D, a16, (int) S.fc1.kind);
+                if (!m.gemm(S.fc1, a16, rows, m.d_y, VitGpuImpl::dtype(S.fc1.kind), err)) return false;
+                k_bias_gelu_cast<<<rows, 256>>>(m.d_y, S.fc1_b, g.merger_hidden, m.d_f16, (int) S.fc2.kind);
+                if (!m.gemm(S.fc2, m.d_f16, rows, m.d_out + (size_t) r0 * g.out_dim, VitGpuImpl::dtype(S.fc2.kind), err)) return false;
+                k_add_bias<<<rows, 256>>>(m.d_out + (size_t) r0 * g.out_dim, S.fc2_b, g.out_dim);
+            }
+            if (!sync_err("a deepstack output") || !copy_out((int) stack)) return false;
+            stage(6);
+        }
     }
     if (!sync_err("the layers")) return false;
     // post norm (into the merger's input kind), then the merger on 4-patch rows, in chunks
-    const int M = N / 4, RM = std::max(1, R / 4);      // a chunk of RM merged rows is 4 * RM tokens: R rows of the 16-bit input
     for (int r0 = 0; r0 < M; r0 += RM) {
         const int rows = std::min(RM, M - r0);
         k_layernorm<<<rows * 4, 256>>>(m.d_x + (size_t) r0 * 4 * D, m.post_w, m.post_b, g.eps, D, a16, (int) m.mm0.kind);
@@ -1441,11 +1483,7 @@ bool VitGpu::encode_any(const PreparedImage* imgp, const DeviceFrame* da, const 
     }
     if (!sync_err("the projector")) return false;
     stage(6);
-    rows.resize((size_t) M * g.out_dim);
-    // wait for the tower here, with the device's own wait (it sleeps: see the blocking-sync flag in load); the copy below would wait for the same work, but a
-    // plain cudaMemcpy spins for it (a processor core at 100% for the ~150 ms the card takes)
-    (void) cudaDeviceSynchronize();
-    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (!copy_out(0)) return false;
     stage(7);
     if (prof)
         std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],

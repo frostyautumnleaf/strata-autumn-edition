@@ -144,7 +144,12 @@ int own_reader_run(const OwnReaderOptions& o) {
     Gguf gg;
     VitGeometry geo;
     std::string err;
-    if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err))
+#if defined(STRATA_VIT_CUDA) || defined(STRATA_VIT_HIP)
+    const bool deepstack = o.gpu;
+#else
+    const bool deepstack = false;
+#endif
+    if (!gg.open(o.mmproj, err) || !vit_geometry_from_gguf(gg, geo, err) || !vit_geometry_supported(geo, err, deepstack))
         return fail("cannot load the vision encoder " + o.mmproj + " (" + err + ")", 1);
     int threads = o.threads;
     std::unique_ptr<VitRef> cpu;
@@ -247,7 +252,7 @@ int own_reader_run(const OwnReaderOptions& o) {
                          "decoded on the CPU");
     }
 #endif
-    std::printf("READY %d own%s\n", geo.out_dim, pairs ? " video" : "");   // the third word names the reader, the fourth says it reads video (a server that does not look reads only "READY")
+    std::printf("READY %d own%s\n", geo.row_dim(), pairs ? " video" : "");   // the third word names the reader, the fourth says it reads video (a server that does not look reads only "READY")
     std::fflush(stdout);
 
     std::string line;
@@ -317,8 +322,8 @@ int own_reader_run(const OwnReaderOptions& o) {
         const int n = nx * ny;
         FILE* f = std::fopen(out.c_str(), "wb");
         if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); continue; }
-        const int32_t hdr[5] = {0x31455653, n, nx, ny, geo.out_dim};
-        const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) n, f) == (size_t) n;
+        const int32_t hdr[5] = {0x31455653, n, nx, ny, geo.row_dim()};
+        const bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(rows.data(), sizeof(float) * (size_t) geo.row_dim(), (size_t) n, f) == (size_t) n;
         std::fclose(f);
         if (!ok) { std::printf("ERR short write to %s\n", out.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();

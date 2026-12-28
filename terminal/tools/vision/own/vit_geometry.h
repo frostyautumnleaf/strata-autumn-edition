@@ -36,7 +36,8 @@ struct VitGeometry {
     int patch_taps = 2;               // v.patch_embd.weight and .1 (the two temporal taps of the 3D patch embed, summed for a still image)
     bool pre_ln = false;              // a v.pre_ln.* norm before the first layer
     int window_pattern = 0;           // clip.vision.n_wa_pattern (0: every layer attends globally)
-    std::vector<int> deepstack;       // layer indices that feed an extra output (clip.vision.is_deepstack_layers)
+    std::vector<int> deepstack;       // layer indices that feed an extra output (clip.vision.is_deepstack_layers), ascending
+    int row_dim() const { return out_dim * (1 + (int) deepstack.size()); }   // an output row: the projector's, then one for each of these layers (llama.cpp's order)
     float rope_theta = 10000.0f;
     float mean[3] = {0.5f, 0.5f, 0.5f};
     float stdv[3] = {0.5f, 0.5f, 0.5f};
@@ -55,6 +56,7 @@ struct VitGeometry {
 bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err);
 
 // True when the operations this geometry needs are all implemented; otherwise `why` says which one is not.
-bool vit_geometry_supported(const VitGeometry& g, std::string& why);
+// `deepstack`: the caller makes the extra outputs too.
+bool vit_geometry_supported(const VitGeometry& g, std::string& why, bool deepstack = false);
 
 }  // namespace strata_vit

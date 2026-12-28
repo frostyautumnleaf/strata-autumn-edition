@@ -1,4 +1,4 @@
-# strata-qwen3vl: Qwen3 / Qwen3-VL 32B from ComfyUI's int8 (ConvRot) safetensors files, every layer split over 1-8 NVIDIA cards.  Linux.  Standalone like src/gemma:
+# strata-qwen3vl: Qwen3 / Qwen3-VL 32B from ComfyUI's int8 (ConvRot) safetensors files or a Q8_0 GGUF, every layer split over 1-8 NVIDIA cards.  Linux.  Standalone like src/gemma:
 #
 #   cmake -S engine/src/qwen3vl -B build-qwen3vl -DQWEN3VL_CUDA_ARCH=86 && cmake --build build-qwen3vl -j
 #

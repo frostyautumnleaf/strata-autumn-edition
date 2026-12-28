@@ -1,6 +1,7 @@
-// strata-qwen3vl: Qwen3 / Qwen3-VL 32B straight from ComfyUI's int8 safetensors files, every layer split over the cards.
+// strata-qwen3vl: Qwen3 / Qwen3-VL 32B straight from ComfyUI's int8 safetensors files or a Q8_0 GGUF, every layer split over the cards.
 //
 //   strata-qwen3vl --model encoder.safetensors --model tail.safetensors [--cards 0,1,2]
+//   strata-qwen3vl --model model-00001-of-00002.gguf [--cards 0,1,2]
 //
 // Requests come on standard input, answers go to standard output; standard error is the log.  A request is lines of "key value", a line "end", then raw little-endian data:
 //
@@ -15,7 +16,7 @@
 //   end
 //   int32 ids[N]   [int32 positions[3][N]]   [int32 row[V]   f32 embed[V][hidden]   f32 features[D][V][hidden]]   [int32 force[F]]
 //
-// Answers: "ready ..." once the weights are on the cards, "prompt ..." after the prompt, "tok ID" for each token, "done ...", or "error REASON" (and exit code 1).
+// Answers: "ready ..." once the weights are on the cards (before the first request with --context, and then with context=N), "prompt ..." after the prompt, "tok ID" for each token, "done ...", or "error REASON" (and exit code 1).
 #include "q3_engine.hpp"
 #include "q3_sampler.hpp"
 
@@ -135,7 +136,8 @@ void usage() {
         "  --shares 1,1,0.9       relative size of each card's share (default equal)\n"
         "  --draft N              most tokens guessed ahead from the text so far, 0-7 (default 3; 0 = off; never changes the text)\n"
         "  --chunk N              prompt tokens read together (default: up to 2048, as video memory allows)\n"
-        "  --readers N            threads a card that read the model files (default 3)\n"
+        "  --readers N            threads a card that read the model files (default 3, 8 for a GGUF)\n"
+        "  --context N            load at once, with room for up to N tokens a request, or as many as the video memory allows\n"
         "  --reserve-mib N        video memory left free on each card (default 64)\n"
         "  --profile              time every step (slower)\n"
         "  --die-with-parent      stop when the program that started this one ends\n"
@@ -152,7 +154,7 @@ int main(int argc, char** argv) {
     std::string dump;
     Options o;
     o.cards = {0};
-    int draft = 3, window = 1;
+    int draft = 3, window = 1, context = 0;
     bool info = false;
     std::signal(SIGPIPE, SIG_DFL);
     try {
@@ -168,6 +170,7 @@ int main(int argc, char** argv) {
             else if (a == "--draft") draft = number(next(), a, 0, 7);
             else if (a == "--chunk") o.chunk = number(next(), a, 0, 4096);
             else if (a == "--readers") o.readers = number(next(), a, 1, 8);
+            else if (a == "--context") context = number(next(), a, 1, 1 << 20);
             else if (a == "--reserve-mib") o.reserve_mib = (size_t) number(next(), a, 0, 1 << 20);
             else if (a == "--profile") o.profile = true;
             else if (a == "--die-with-parent") prctl(PR_SET_PDEATHSIG, SIGKILL);
@@ -182,7 +185,7 @@ int main(int argc, char** argv) {
         Model m;
         open_model(files, m);
         std::fprintf(stderr, "strata-qwen3vl: %d layers, width %d, MLP %d, %d heads (%d key/value), vocabulary %d, int8%s\n", (int) m.layers.size(), m.hidden, m.ff, m.heads, m.kv_heads,
-                     m.vocab, m.rot ? " ConvRot" : "");
+                     m.vocab, m.head.q8 ? " from Q8_0" : m.rot ? " ConvRot" : "");
         if (info) {
             for (const Share& s : split_model(m, (int) o.cards.size(), o.shares))
                 std::printf("heads %d-%d, MLP %d, head rows %d, %.2f GiB\n", s.h0 * 8, s.h1 * 8 - 1, s.ff(), (s.t1 - s.t0) * TILE, (double) s.weight_bytes(m) / (1 << 30));
@@ -190,19 +193,25 @@ int main(int argc, char** argv) {
         }
         std::unique_ptr<Engine> e;
         bool ready = false;
+        auto start = [&](int tokens) {
+            if (!e) e = std::make_unique<Engine>(m, o);
+            if (context > 0 && !ready) tokens = context = e->fit(context);
+            e->reserve(tokens);
+            if (ready) return;
+            std::fputs(e->plan().c_str(), stderr);
+            const double t1 = now_ms();
+            e->load();
+            std::printf("ready start_ms=%.0f load_ms=%.0f", t1 - t0, now_ms() - t1);
+            if (context > 0) std::printf(" context=%d", context - 8);
+            std::printf("\n");
+            std::fflush(stdout);
+            ready = true;
+        };
+        if (context > 0) start(context);
         while (true) {
             Request r;
             if (!read_request(r, m.hidden)) break;
-            if (!e) e = std::make_unique<Engine>(m, o);
-            e->reserve(r.tokens + std::max(r.max_new, r.force) + 8);
-            if (!ready) {
-                std::fputs(e->plan().c_str(), stderr);
-                const double t1 = now_ms();
-                e->load();
-                std::printf("ready start_ms=%.0f load_ms=%.0f\n", t1 - t0, now_ms() - t1);
-                std::fflush(stdout);
-                ready = true;
-            }
+            start(r.tokens + std::max(r.max_new, r.force) + 8);
             Prompt p;
             p.n = r.tokens;
             p.ids = r.ids.data();

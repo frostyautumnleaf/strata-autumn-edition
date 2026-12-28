@@ -54,6 +54,7 @@ struct LayerW {
 };
 
 constexpr size_t STAGE = size_t(16) << 20;          // one upload
+constexpr size_t SCALES = size_t(256) << 10;        // and the row scales made for it
 constexpr unsigned RELEASE = 0x3fffffffu;           // a flag value no wait is beyond: lets every card run out after an error
 
 struct Card {
@@ -383,10 +384,11 @@ struct EngineState {
         int r0, rows;                 // rows of the file's matrix (whole tiles)
         int c0, cols;                 // and its columns
         uint4* dst;
+        float* scale;                 // where a Q8_0 matrix's row scales go
     };
-    void add(std::vector<Piece>& v, const Mat& a, int r0, int rows, int c0, int cols, uint4* dst) const {
+    void add(std::vector<Piece>& v, const Mat& a, int r0, int rows, int c0, int cols, uint4* dst, float* scale) const {
         const int step = std::max(1, (int) (STAGE / (size_t) cols / TILE)) * TILE;
-        for (int r = 0; r < rows; r += step) v.push_back(Piece{&a, r0 + r, std::min(step, rows - r), c0, cols, dst + (size_t) r * cols / 16});
+        for (int r = 0; r < rows; r += step) v.push_back(Piece{&a, r0 + r, std::min(step, rows - r), c0, cols, dst + (size_t) r * cols / 16, scale + r});
     }
 
     void load_card(Card& c) {
@@ -396,32 +398,34 @@ struct EngineState {
             const Layer& A = m.layers[l];
             const LayerW& W = c.L[l];
             const size_t row = (size_t) N / 16;       // uint4 a row
-            add(pieces, A.q, h0 * 8 * D, H * 8 * D, 0, N, W.qkv);
-            add(pieces, A.k, h0 * D, H * D, 0, N, W.qkv + (size_t) H * 8 * D * row);
-            add(pieces, A.v, h0 * D, H * D, 0, N, W.qkv + (size_t) H * 9 * D * row);
-            add(pieces, A.o, 0, N, h0 * 8 * D, H * 8 * D, W.o);
-            add(pieces, A.gate, f0, F, 0, N, W.gu);
-            add(pieces, A.up, f0, F, 0, N, W.gu + (size_t) F * row);
-            add(pieces, A.down, 0, N, f0, F, W.down);
+            add(pieces, A.q, h0 * 8 * D, H * 8 * D, 0, N, W.qkv, W.s_qkv);
+            add(pieces, A.k, h0 * D, H * D, 0, N, W.qkv + (size_t) H * 8 * D * row, W.s_qkv + H * 8 * D);
+            add(pieces, A.v, h0 * D, H * D, 0, N, W.qkv + (size_t) H * 9 * D * row, W.s_qkv + H * 9 * D);
+            add(pieces, A.o, 0, N, h0 * 8 * D, H * 8 * D, W.o, W.s_o);
+            add(pieces, A.gate, f0, F, 0, N, W.gu, W.s_gu);
+            add(pieces, A.up, f0, F, 0, N, W.gu + (size_t) F * row, W.s_gu + F);
+            add(pieces, A.down, 0, N, f0, F, W.down, W.s_down);
         }
-        add(pieces, m.head, c.sh.t0 * TILE, c.head_rows, 0, N, c.head);
+        add(pieces, m.head, c.sh.t0 * TILE, c.head_rows, 0, N, c.head, c.s_head);
         auto put = [&](float* dst, const float* src, size_t n) { ck(cudaMemcpy(dst, src, n * 4, cudaMemcpyHostToDevice), "scales"); };
         for (size_t l = 0; l < m.layers.size(); ++l) {
             const Layer& A = m.layers[l];
             const LayerW& W = c.L[l];
-            put(W.s_qkv, A.q.scale.data() + h0 * 8 * D, (size_t) H * 8 * D);
-            put(W.s_qkv + H * 8 * D, A.k.scale.data() + h0 * D, (size_t) H * D);
-            put(W.s_qkv + H * 9 * D, A.v.scale.data() + h0 * D, (size_t) H * D);
-            put(W.s_o, A.o.scale.data(), (size_t) N);
-            put(W.s_gu, A.gate.scale.data() + f0, (size_t) F);
-            put(W.s_gu + F, A.up.scale.data() + f0, (size_t) F);
-            put(W.s_down, A.down.scale.data(), (size_t) N);
+            if (!A.q.q8) {
+                put(W.s_qkv, A.q.scale.data() + h0 * 8 * D, (size_t) H * 8 * D);
+                put(W.s_qkv + H * 8 * D, A.k.scale.data() + h0 * D, (size_t) H * D);
+                put(W.s_qkv + H * 9 * D, A.v.scale.data() + h0 * D, (size_t) H * D);
+                put(W.s_o, A.o.scale.data(), (size_t) N);
+                put(W.s_gu, A.gate.scale.data() + f0, (size_t) F);
+                put(W.s_gu + F, A.up.scale.data() + f0, (size_t) F);
+                put(W.s_down, A.down.scale.data(), (size_t) N);
+            }
             put(W.in_norm, A.in_norm.data(), (size_t) N);
             put(W.post_norm, A.post_norm.data(), (size_t) N);
             put(W.q_norm, A.q_norm.data(), HEAD_DIM);
             put(W.k_norm, A.k_norm.data(), HEAD_DIM);
         }
-        put(c.s_head, m.head.scale.data() + c.sh.t0 * TILE, (size_t) c.head_rows);
+        if (!m.head.q8) put(c.s_head, m.head.scale.data() + c.sh.t0 * TILE, (size_t) c.head_rows);
         put(c.norm, m.norm.data(), (size_t) N);
 
         std::atomic<size_t> next{0};
@@ -430,13 +434,14 @@ struct EngineState {
         for (int k = 0; k < o.readers; ++k) {
             ts.emplace_back([&, k] {
                 char* buf[2] = {nullptr, nullptr};
+                std::vector<unsigned char> raw;
                 cudaStream_t s = nullptr;
                 cudaEvent_t ev[2] = {nullptr, nullptr};
                 try {
                     ck(cudaSetDevice(c.dev), "select card");
                     ck(cudaStreamCreate(&s), "stream");
                     for (int b = 0; b < 2; ++b) {
-                        ck(cudaHostAlloc(&buf[b], STAGE, cudaHostAllocDefault), "upload buffer");
+                        ck(cudaHostAlloc(&buf[b], STAGE + SCALES, cudaHostAllocDefault), "upload buffer");
                         ck(cudaEventCreate(&ev[b]), "event");
                     }
                     uint32_t* stage = reinterpret_cast<uint32_t*>(c.scratch + (size_t) k * STAGE);
@@ -446,7 +451,12 @@ struct EngineState {
                         const Piece& p = pieces[i];
                         ck(cudaEventSynchronize(ev[b]), "upload");
                         const uint64_t w = (uint64_t) p.mat->cols;
-                        if (p.cols == p.mat->cols) {
+                        if (p.mat->q8) {
+                            float* sc = reinterpret_cast<float*>(buf[b] + STAGE);
+                            if ((size_t) p.rows * 4 > SCALES) throw std::runtime_error("too many rows in one upload");
+                            read_rotated(*p.mat, p.r0, p.rows, p.c0, p.cols, reinterpret_cast<int8_t*>(buf[b]), sc, raw);
+                            ck(cudaMemcpyAsync(p.scale, sc, (size_t) p.rows * 4, cudaMemcpyHostToDevice, s), "scales");
+                        } else if (p.cols == p.mat->cols) {
                             read_at(p.mat->q.fd, buf[b], (size_t) p.rows * w, p.mat->q.off + (uint64_t) p.r0 * w);
                         } else {
                             for (int r = 0; r < p.rows; ++r)
@@ -478,7 +488,7 @@ Engine::Engine(const Model& m, const Options& opt) : s(new EngineState(m, opt)) 
     EngineState& e = *s;
     if (e.o.cards.empty()) throw std::runtime_error("no card given");
     if (e.o.chunk != 0) e.o.chunk = std::max(MAX_T, std::min(4096, e.o.chunk));
-    e.o.readers = std::max(1, std::min(8, e.o.readers));
+    e.o.readers = e.o.readers == 0 ? (m.head.q8 ? 8 : 3) : std::max(1, std::min(8, e.o.readers));
     const std::vector<Share> sh = split_model(m, (int) e.o.cards.size(), e.o.shares);
     for (int i = 0; i < 64; ++i) e.freq.push_back(1.0 / std::pow(m.theta, 2.0 * i / HEAD_DIM));
     for (size_t i = 0; i < sh.size(); ++i) {
@@ -573,6 +583,27 @@ void Engine::reserve(int ctx) {
         e.work_of(c, a, ctx);
     });
     e.cap = ctx;
+}
+
+int Engine::fit(int want) {
+    EngineState& e = *s;
+    const int asked = e.o.chunk;
+    e.o.chunk = asked ? asked : 512;
+    int ctx = (int) align_up((size_t) std::max(want, SEG), SEG);
+    for (;; ctx -= SEG) {
+        std::atomic<bool> fits{true};
+        e.all([&](Card& c) {
+            size_t free_b = 0, total = 0;
+            ck(cudaMemGetInfo(&free_b, &total), "free memory");
+            Arena w, a;
+            e.weights_of(c, w);
+            e.work_of(c, a, ctx);
+            if (w.used + a.used + (e.o.reserve_mib << 20) > free_b) fits = false;
+        });
+        if (fits || ctx <= SEG) break;
+    }
+    e.o.chunk = asked;
+    return ctx;
 }
 
 void Engine::load() {
